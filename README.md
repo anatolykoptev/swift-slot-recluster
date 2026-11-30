@@ -84,7 +84,7 @@ It runs once over the finished meeting rather than in eDIAR's 90 s streaming win
 voices whose source-slot sets are disjoint and whose centroids reach the cosine threshold.
 The rules, the defaults and the reasoning behind each: [docs/ALGORITHM.md](docs/ALGORITHM.md).
 
-Mutation score: 94% (55 of 58 mutants killed by [Muter](https://github.com/muter-mutation-testing/muter) 17); every guard is mutation-checked in CI by a named mutant in [scripts/mutants.sh](scripts/mutants.sh).
+Mutation score: 91% (53 of 58 mutants killed by [Muter](https://github.com/muter-mutation-testing/muter) 17); every guard and fallback of the algorithm is mutation-checked in CI by a named mutant in [scripts/mutants.sh](scripts/mutants.sh).
 
 ## Contributing
 
