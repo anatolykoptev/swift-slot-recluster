@@ -18,11 +18,13 @@
 //    between the clusters' centroids below `maxCosine` (eDIAR: 0.6), and every cluster holding at least `minClusterSeconds`
 //    (eDIAR: 2 s) and `minClusterShare` (eDIAR: 3 %) of the slot's speech.
 // After the split, the pair of clusters with the highest duration-weighted centroid cosine is merged while that cosine is
-// `mergeCosine` or more, whatever their slots, so a person the head gave two slots comes back together. eDIAR merges across
-// slots too (above 0.62, never two groups sharing a slot, never two overlapping in time for more than 12 % of the less active
-// one); here every pair is eligible, so a merge can also rejoin clusters split from one slot. This runs on
-// EVERY meeting, saturated or not, so an unsaturated meeting keeps its slots as voices only where the embeddings say they are
-// different people; it can merge, never split.
+// `mergeCosine` or more, but every cluster carries the set of source slots it was built from and two clusters whose sets
+// intersect are never merged. That same-slot cannot-link is the cross-slot merge rule of eDIAR's offline variant;
+// streaming eDIAR disables the cross-slot merge. A person the head gave two different slots still comes back together,
+// while an accepted split of one slot cannot be undone through a third voice. In that offline merge eDIAR also refuses
+// two groups overlapping in time for more than 12 % of the less active one; that co-activity exclusion is not applied here.
+// This runs on EVERY meeting, saturated or not, so an unsaturated meeting keeps its slots as voices only where the embeddings
+// say they are different people; it can merge, never split.
 // Other differences from eDIAR: it runs once over the whole finished meeting instead of in a 90 s streaming window (whose
 // slot-anchored ids drift on long meetings with short turns), so one slot can hold more people than eDIAR's limit of 4 clusters
 // (`maxClusters`, default 8); a segment too short to embed takes the label of the nearest embedded segment of its slot; a long
@@ -176,9 +178,13 @@ public enum SlotRecluster {
     }
 
     /// Merges the two clusters whose duration-weighted centroids have the highest cosine while it is `cosine` or more,
-    /// re-computing the merged centroid each time; the labels come back dense, by first appearance.
+    /// re-computing the merged centroid each time. Every cluster carries the set of source slots it was built from;
+    /// a pair whose sets intersect is never eligible, so a split cannot be undone through a third cluster. The labels
+    /// come back dense, by first appearance.
     static func merge(_ labels: [Int], unit: [[Float]], units: [Unit], cosine: Float) -> [Int] {
         var labels = labels
+        var sourceSlots: [Int: Set<Int>] = [:]
+        for (i, label) in labels.enumerated() { sourceSlots[label, default: []].insert(units[i].slot) }
         while true {
             let ids = Set(labels).sorted()
             guard ids.count > 1 else { break }
@@ -186,14 +192,21 @@ public enum SlotRecluster {
                 let idx = labels.indices.filter { labels[$0] == id }
                 return centroid(of: idx.map { unit[$0] }, weights: idx.map { units[$0].seconds })
             }
-            var best: Float = -.infinity
-            var pair = (0, 0)
+            var best: Float?
+            var pair: (Int, Int)?
             for a in 0..<ids.count { for b in (a + 1)..<ids.count {
+                let left = sourceSlots[ids[a], default: []]
+                let right = sourceSlots[ids[b], default: []]
+                if !left.isDisjoint(with: right) { continue }
                 let c = dot(centres[a], centres[b])
-                if c > best { best = c; pair = (ids[a], ids[b]) }
+                if best == nil || c > best! { best = c; pair = (ids[a], ids[b]) }
             } }
-            guard best >= cosine else { break }
+            guard let best, let pair, best >= cosine else { break }
             labels = labels.map { $0 == pair.1 ? pair.0 : $0 }
+            var union = sourceSlots[pair.0, default: []]
+            union.formUnion(sourceSlots[pair.1, default: []])
+            sourceSlots[pair.0] = union
+            sourceSlots.removeValue(forKey: pair.1)
         }
         var dense: [Int: Int] = [:]
         return labels.map { l in
