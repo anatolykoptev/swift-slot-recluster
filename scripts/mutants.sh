@@ -70,8 +70,8 @@ mutant assemble-slot-filter "$SRC" \
   'units[$0].slot == span.slot && units[$0].start >= span.start' \
   'units[$0].slot != span.slot && units[$0].start >= span.start'
 mutant unit-min-length "$SRC" \
-  'guard end - start >= settings.minUnitSeconds else { continue }' \
-  'guard end - start >= 0 else { continue }'
+  'if seconds >= settings.minUnitSeconds {' \
+  'if seconds >= 0 {'
 mutant assemble-nearest-same-slot "$SRC" \
   'let near = units.indices.filter { units[$0].slot == span.slot }' \
   'let near = units.indices.filter { _ in true }'
@@ -101,13 +101,86 @@ mutant embedding-validation-non-finite "$SRC" \
 mutant embedding-validation-length "$SRC" \
   'v.count != vectors[0].count || ' \
   ''
-mutant embedding-validation-empty "$SRC" \
-  ' || v.isEmpty' \
-  ''
 mutant defaults-table "$SRC" \
   'maxClusters: Int = 8, mergeCosine: Float = 0.7' \
   'maxClusters: Int = 8, mergeCosine: Float = 0.65' \
   theDefaultsTableMatchesSettings
+mutant plan-slot-count "$SRC" \
+  'guard slotCount > 0 else' \
+  'guard true else' \
+  aSlotCountOfZeroOrLessIsRefused
+mutant plan-slot-upper "$SRC" \
+  'span.slot < slotCount else' \
+  'span.slot <= slotCount else' \
+  aSlotAboveTheLastIsRefused
+mutant plan-slot-lower "$SRC" \
+  'guard span.slot >= 0, ' \
+  'guard true, ' \
+  aNegativeSlotIsRefused
+mutant plan-span-finite "$SRC" \
+  'guard (span.end - span.start).isFinite, span.end' \
+  'guard span.end' \
+  nonFiniteEndpointsAreRefused
+mutant plan-span-increasing "$SRC" \
+  'guard (span.end - span.start).isFinite, span.end > span.start else' \
+  'guard (span.end - span.start).isFinite, span.end >= span.start else' \
+  emptyAndBackwardsSpansAreRefused
+mutant plan-overlap "$SRC" \
+  'where spans[after].start < spans[before].end {' \
+  'where false {' \
+  nestedAndOverlappingSpansOfOneSlotAreRefused
+mutant plan-overlap-touching "$SRC" \
+  'where spans[after].start < spans[before].end {' \
+  'where spans[after].start <= spans[before].end {' \
+  disjointSpansAreAcceptedInAnyOrder
+mutant plan-piece-limit "$SRC" \
+  'guard wanted <= Double(maxPieces - pieces) else' \
+  'guard wanted <= 2 * Double(maxPieces - pieces) else' \
+  moreThanTheMostPiecesIsRefused
+mutant plan-setting-maxCosine "$SRC" \
+  '("maxCosine", settings.maxCosine.isFinite && (-1...1).contains(settings.maxCosine))' \
+  '("maxCosine", true)' \
+  settingsOutsideTheirDomainAreRefusedBeforeEmbedding
+mutant plan-setting-minClusterSeconds "$SRC" \
+  '("minClusterSeconds", settings.minClusterSeconds.isFinite && settings.minClusterSeconds >= 0)' \
+  '("minClusterSeconds", true)' \
+  settingsOutsideTheirDomainAreRefusedBeforeEmbedding
+mutant plan-setting-minClusterShare "$SRC" \
+  '("minClusterShare", settings.minClusterShare.isFinite && (0...1).contains(settings.minClusterShare))' \
+  '("minClusterShare", true)' \
+  settingsOutsideTheirDomainAreRefusedBeforeEmbedding
+mutant plan-setting-maxClusters "$SRC" \
+  '("maxClusters", settings.maxClusters >= 1)' \
+  '("maxClusters", true)' \
+  settingsOutsideTheirDomainAreRefusedBeforeEmbedding
+mutant plan-setting-mergeCosine "$SRC" \
+  '("mergeCosine", settings.mergeCosine.isFinite && (-1...1).contains(settings.mergeCosine))' \
+  '("mergeCosine", true)' \
+  settingsOutsideTheirDomainAreRefusedBeforeEmbedding
+mutant plan-setting-minUnitSeconds "$SRC" \
+  '("minUnitSeconds", settings.minUnitSeconds.isFinite && settings.minUnitSeconds >= 0)' \
+  '("minUnitSeconds", true)' \
+  settingsOutsideTheirDomainAreRefusedBeforeEmbedding
+mutant plan-setting-maxUnitSeconds "$SRC" \
+  '("maxUnitSeconds", settings.maxUnitSeconds.isFinite && settings.maxUnitSeconds > 0)' \
+  '("maxUnitSeconds", true)' \
+  settingsOutsideTheirDomainAreRefusedBeforeEmbedding
+mutant rows-zero-refused "$SRC" \
+  'guard norm(v) > 0 else' \
+  'guard norm(v) >= 0 else' \
+  aZeroRowIsRefused
+mutant rows-norm-in-double "$SRC" \
+  'squares += Double(x) * Double(x)' \
+  'squares += Double(x * x)' \
+  extremeFiniteMagnitudesKeepTheirDirection
+mutant centroid-cancellation "$SRC" \
+  'guard total > cancellation * weights.reduce(0, +) else' \
+  'guard total > 0 else' \
+  aCentroidThatCancelsOutIsAnErrorNotAZeroVector
+mutant assemble-degenerate-error "$SRC" \
+  'throw SplitError.degenerateCentroid' \
+  'centroids[l] = []; continue' \
+  aCentroidThatCancelsOutIsAnErrorNotAZeroVector
 # ---------------------------------------------------------------------------------------------------------------------
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/slot-mutants.XXXXXX")"

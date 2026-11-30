@@ -72,9 +72,17 @@ for segment in outcome.segments {
 
 Each segment also carries its voice's centroid `embedding` (empty for a voice with no segment long enough to
 embed). Pass the spans sorted by time to get voices numbered in
-order of first appearance. `run` throws `SplitError.badEmbedding` when the embedder returns an empty vector, a
-NaN, an infinity or vectors of different lengths, and passes on the embedder's own errors; keep the diarizer's
-own labels in that case. Every threshold is a field of `SlotRecluster.Settings`.
+order of first appearance. Every threshold is a field of `SlotRecluster.Settings`.
+
+`run` checks its input before it calls the embedder (`SlotRecluster.plan(spans:slotCount:settings:)` is the same
+check as a throwing function that returns the pieces to embed). It throws `SplitError.invalidSetting` for a
+setting outside its domain, `invalidSlotCount`, `invalidSpan` (NaN or infinite endpoint, or a span that does not end
+after it starts), `slotOutOfRange`, `overlappingSpans` (two spans of one slot overlap; spans of different slots may,
+and spans may come in any order) and `tooManyPieces` (more than `SlotRecluster.maxPieces`). It throws
+`SplitError.badEmbedding` when the embedder returns an empty vector, an all-zero vector, a NaN, an infinity or
+vectors of different lengths, and `degenerateCentroid` when the rows of one voice cancel out. It passes on the
+embedder's own errors. Keep the diarizer's own labels after any of these. Every centroid in a successful answer is
+finite with length 1.
 
 ## How it works
 
