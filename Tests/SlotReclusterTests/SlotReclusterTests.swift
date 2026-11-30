@@ -272,10 +272,12 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
         #expect(first.speaker == second.speaker)
     }
 
-    /// Two voices split out of one slot must not be joined again through a third voice. A = 0° and B = 55° share
-    /// slot 0 (cosine 0.574, so the split is accepted); C = 25° sits on slot 1 with the same speech weight as A.
-    /// A-C merge first, but the provenance of that merged voice still contains slot 0, so B cannot be folded into it.
+    /// Two voices split out of one slot must not be joined again through a third voice. C = 25° sits on slot 0;
+    /// A = 0° and B = 55° share slot 1 (cosine 0.574, so the split is accepted), with the same speech weight as C.
+    /// C is labelled before the siblings, so the A-C merge survives under C's label: only carrying the union of
+    /// source slots forward keeps B out of that merged voice.
     /// Mutation: SlotRecluster.merge, delete the source-slot intersection refusal -> RED (A and B become one voice).
+    /// Mutation: SlotRecluster.merge, stop unioning source slots on a merge -> RED (A and B become one voice).
     @Test func aMergeCannotRejoinClustersSplitFromTheSameSlot() async throws {
         func direction(for speaker: Int) -> [Float] {
             var v = [Float](repeating: 0, count: 9)
@@ -294,7 +296,7 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
             return v
         }
 
-        var segs = turns(0, 0, from: 0) + turns(0, 1, from: 40) + turns(1, 2, from: 80)
+        var segs = turns(0, 2, from: 0) + turns(1, 0, from: 40) + turns(1, 1, from: 80)
         for filler in 0..<6 { segs += turns(filler + 2, filler + 3, from: 120 + Double(filler) * 40) }
         let spans = segs.map { SlotRecluster.Span(slot: $0.slot, start: $0.start, end: $0.end) }
         let embed: SlotRecluster.Embed = { ranges in
@@ -307,9 +309,9 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
 
         let out = try await SlotRecluster.run(spans: spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: embed)
         #expect(out.saturated)
-        let a = try #require(out.segments.first { abs($0.start - 0) < 1e-6 })
-        let b = try #require(out.segments.first { abs($0.start - 40) < 1e-6 })
-        let c = try #require(out.segments.first { abs($0.start - 80) < 1e-6 })
+        let c = try #require(out.segments.first { abs($0.start - 0) < 1e-6 })
+        let a = try #require(out.segments.first { abs($0.start - 40) < 1e-6 })
+        let b = try #require(out.segments.first { abs($0.start - 80) < 1e-6 })
         #expect(a.speaker == c.speaker)
         #expect(a.speaker != b.speaker)
         #expect(out.speakers == 8)
@@ -368,16 +370,23 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
         }
     }
 
-    /// Property over three fixed seeds: speaker ids are dense from zero, and every voice with embedded speech carries
-    /// one finite centroid of unit length on all its segments.
+    /// Property over three fixed seeds: speaker ids are dense from zero, and every output segment of a slot that
+    /// produced embedded units carries a non-empty finite centroid of unit length, the same one on every segment of
+    /// that voice. The slots are derived from the input spans so the test cannot pass by dropping every centroid.
     @Test func generatedMeetingsHaveDenseSpeakersAndUnitCentroids() async throws {
         for seed: UInt64 in [11, 29, 57] {
             let m = generatedMeeting(seed: seed)
-            let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: m.embed)
+            let settings = SlotRecluster.Settings()
+            let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: settings, embed: m.embed)
             let ids = Set(out.segments.map(\.speaker)).sorted()
             #expect(ids == Array(0..<out.speakers))
+            let embeddedSlots = Set(m.spans.filter { $0.end - $0.start >= settings.minUnitSeconds }.map(\.slot))
             var centroids: [Int: [Float]] = [:]
-            for segment in out.segments where !segment.embedding.isEmpty {
+            for segment in out.segments {
+                let midpoint = (segment.start + segment.end) / 2
+                let source = try #require(m.spans.first { $0.start <= midpoint && midpoint < $0.end })
+                guard embeddedSlots.contains(source.slot) else { continue }
+                #expect(!segment.embedding.isEmpty)
                 let finite = segment.embedding.allSatisfy { $0.isFinite }
                 #expect(finite)
                 let norm = segment.embedding.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
