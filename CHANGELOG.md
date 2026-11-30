@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/anatolykoptev/swift-slot-recluster/compare/v0.1.1...v0.2.0) (2026-11-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* units(for:settings:) is replaced by plan(spans:slotCount:settings:) throws; SplitError gained cases.
+
+### Fixed
+
+* validate the timeline, settings and embeddings before planning ([#21](https://github.com/anatolykoptev/swift-slot-recluster/issues/21)) ([14c3e44](https://github.com/anatolykoptev/swift-slot-recluster/commit/14c3e44eebfbc842eed70a0c006ee27c9e8fb394))
+
 ## [0.1.1](https://github.com/anatolykoptev/swift-slot-recluster/compare/v0.1.0...v0.1.1) (2026-11-30)
 
 
