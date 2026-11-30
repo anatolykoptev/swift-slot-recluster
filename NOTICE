@@ -1,0 +1,6 @@
+SlotRecluster
+Copyright 2026 Anatoly Koptev
+
+This product implements the slot-splitting rules of eDIAR
+(arXiv 2611.18529; https://github.com/KyuDan1/eDIAR), licensed under the
+Apache License, Version 2.0. No eDIAR source code is included.
