@@ -201,6 +201,49 @@ private func report(_ m: Meeting, _ out: SlotRecluster.Outcome) -> (speakers: In
         #expect(first.speaker == second.speaker)
     }
 
+    /// Two voices split out of one slot must not be joined again through a third voice. A = 0° and B = 55° share
+    /// slot 0 (cosine 0.574, so the split is accepted); C = 25° sits on slot 1 with the same speech weight as A.
+    /// A-C merge first, but the provenance of that merged voice still contains slot 0, so B cannot be folded into it.
+    /// Mutation: SlotRecluster.merge, delete the source-slot intersection refusal -> RED (A and B become one voice).
+    @Test func aMergeCannotRejoinClustersSplitFromTheSameSlot() async throws {
+        func direction(for speaker: Int) -> [Float] {
+            var v = [Float](repeating: 0, count: 9)
+            switch speaker {
+            case 0:
+                v[0] = 1   // A: 0°
+            case 1:
+                v[0] = Float(cos(55.0 * Double.pi / 180.0))   // B: 55°
+                v[1] = Float(sin(55.0 * Double.pi / 180.0))
+            case 2:
+                v[0] = Float(cos(25.0 * Double.pi / 180.0))   // C: 25°
+                v[1] = Float(sin(25.0 * Double.pi / 180.0))
+            default:
+                v[speaker] = 1   // six orthogonal filler voices on slots 2...7
+            }
+            return v
+        }
+
+        var segs = turns(0, 0, from: 0) + turns(0, 1, from: 40) + turns(1, 2, from: 80)
+        for filler in 0..<6 { segs += turns(filler + 2, filler + 3, from: 120 + Double(filler) * 40) }
+        let spans = segs.map { SlotRecluster.Span(slot: $0.slot, start: $0.start, end: $0.end) }
+        let embed: SlotRecluster.Embed = { ranges in
+            ranges.map { r in
+                let mid = (r.lowerBound + r.upperBound) / 2
+                let speaker = segs.first { $0.start <= mid && mid < $0.end }!.speaker
+                return direction(for: speaker)
+            }
+        }
+
+        let out = try await SlotRecluster.run(spans: spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: embed)
+        #expect(out.saturated)
+        let a = try #require(out.segments.first { abs($0.start - 0) < 1e-6 })
+        let b = try #require(out.segments.first { abs($0.start - 40) < 1e-6 })
+        let c = try #require(out.segments.first { abs($0.start - 80) < 1e-6 })
+        #expect(a.speaker == c.speaker)
+        #expect(a.speaker != b.speaker)
+        #expect(out.speakers == 8)
+    }
+
     /// The merge is by cosine of the centroids: orthogonal voices are never merged, however many slots they share out.
     @Test func differentPeopleOnDifferentSlotsAreNeverMerged() async throws {
         let m = Meeting(segs: (0..<7).flatMap { turns($0, $0, from: Double($0) * 40) })

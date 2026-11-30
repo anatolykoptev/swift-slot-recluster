@@ -18,11 +18,12 @@ segment assigned to a voice, plus each voice's centroid embedding.
    centroids has a cosine below `maxCosine` and every cluster holds at least `minClusterSeconds` and
    `minClusterShare` of the slot's embedded speech; the first k that breaks a rule
    stops the search, and the last k that held is kept (1 when k = 2 already fails), as in eDIAR's e-means.
-4. **Merge.** Over all clusters of the meeting, from any slot, the pair whose duration-weighted centroids have
-   the highest cosine is merged while that cosine is at least `mergeCosine`; the merged centroid is recomputed
-   each time, until no pair qualifies. This
-   runs on every meeting, saturated or not: it can join a person the diarizer gave two slots, and it never
-   splits anything.
+4. **Merge.** Over all clusters of the meeting, the pair whose duration-weighted centroids have the highest cosine
+   is merged while that cosine is at least `mergeCosine`; the merged centroid is recomputed each time, until no pair
+   qualifies. Every cluster carries the set of source slots it was built from, a merge unions the sets, and a pair whose
+   sets intersect is never eligible. This matches eDIAR's same-slot exclusion: two voices split out of one slot cannot be
+   joined again through a third cluster. eDIAR's separate co-activity exclusion is not applied. The merge runs on every
+   meeting, saturated or not: it can join a person the diarizer gave two different slots, and it never splits anything.
 5. **Short segments.** A span too short to embed takes the voice of the nearest embedded piece of its own slot.
    A slot with nothing long enough to embed stays one voice with an empty embedding.
 6. **Labels.** Voices are numbered 0, 1, 2, … in the order the spans are given, so time-sorted spans give
@@ -54,11 +55,11 @@ SlotRecluster runs once over the finished meeting, which changes three things:
   with at most 4 clusters per slot and 10.0 with at most 8. On the other saturated recordings 4 and 8 give the
   same answer.
 - **The merge.** eDIAR also merges clusters across slots: above a cosine of 0.62, never two groups that share a
-  slot, and never two that overlap in time for more than 12 % of the less active one. Here every pair of the
-  meeting's clusters is eligible and the centroids are weighted by speech duration and recomputed after each
-  join, so a merge can in principle also rejoin two clusters split from one slot. On 27 labelled recordings, centroids of different speakers on different
-  slots reach a cosine of 0.585 at most (188 pairs of slots with 20 s or more each), while the same speaker on
-  two slots sits at 0.75 and 0.96. 0.7 lies in that gap.
+  slot, and never two that overlap in time for more than 12 % of the less active one. SlotRecluster matches the
+  same-slot exclusion by carrying each cluster's set of source slots through the merge; it does not apply the
+  co-activity exclusion. The centroids are weighted by speech duration and recomputed after each join. On 27 labelled
+  recordings, centroids of different speakers on different slots reach a cosine of 0.585 at most (188 pairs of slots
+  with 20 s or more each), while the same speaker on two slots sits at 0.75 and 0.96. 0.7 lies in that gap.
 
 ## Why the gate matters
 
