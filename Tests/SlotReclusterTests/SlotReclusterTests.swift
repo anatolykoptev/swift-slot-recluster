@@ -720,7 +720,8 @@ private func unreachedEmbedder(_ calls: Calls) -> SlotRecluster.Embed {
     @Test func rowsThatOnlyPartlyCancelStillHaveACentroid() async throws {
         let out = try await run([[1, 0], [-0.8, 0.6]])
         let c = try #require(out.segments.first?.embedding)
-        #expect(abs(c.reduce(0.0) { $0 + Double($1) * Double($1) } - 1) < 1e-6)
+        let squaredLength: Double = c.reduce(0.0) { (sum: Double, x: Float) -> Double in sum + Double(x) * Double(x) }
+        #expect(abs(squaredLength - 1) < 1e-6)
     }
 }
 
