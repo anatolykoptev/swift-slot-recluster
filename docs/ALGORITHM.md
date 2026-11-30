@@ -99,15 +99,17 @@ Silicon Mac, where the embedding pass with a Core ML WeSpeaker ResNet34 model to
 ## Cancellation and progress
 
 `run` is cooperative with Swift concurrency. It checks `Task.checkCancellation()` before and after every call to the
-embedder and at a checkpoint in each later stage: once per slot while clustering, before every k of a split, before
-every merge round, and before every span while assembling. A cancelled run throws `CancellationError`, asks the
-embedder for no further batch and returns no `Outcome`, even when the embedder itself ignores cancellation. The
-embedder is called serially from the task that called `run`, so a closure may keep unsynchronised state or hand its
-work to an actor. The embedder and progress closures are not `@Sendable`: that would stop a caller from capturing a
-non-Sendable model.
+embedder, right after the progress report that starts each later stage (clustering, merging, assembling) and after the
+last one (`finished`, just before the result is returned), and at a checkpoint inside the stages: once per slot while
+clustering, before every k of a split, before every merge round and before every span while assembling. A cancelled run
+throws `CancellationError`, asks the embedder for no further batch and returns no `Outcome`, even when the embedder
+itself ignores cancellation. Cancellation is noticed at the next checkpoint, so a stage in progress finishes its current
+step first. An error the embedder throws propagates unchanged. The embedder is called serially from the task that called
+`run`, so a closure may keep unsynchronised state or hand its work to an actor. The embedder and progress closures
+are not `@Sendable`: that would stop a caller from capturing a non-Sendable model.
 
 The optional `progress` handler receives a `Progress` report (stage, completed, total) when the pieces are planned,
-after every embedded batch, and as clustering, merging and assembling start. Reports never go backwards: the stage
+after every embedded batch, as clustering, merging and assembling start, and when the result is complete (`finished`). Reports never go backwards: the stage
 never decreases, and while embedding `completed` strictly increases up to `total`.
 
 ## Errors

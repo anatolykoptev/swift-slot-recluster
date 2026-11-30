@@ -20,33 +20,48 @@ private let sixPieces: [SlotRecluster.Span] = (0..<6).map { .init(slot: 0, start
 
 private func cancelCurrentTask() { withUnsafeCurrentTask { $0?.cancel() } }
 
-private enum Trigger { case never, beforeStart, embedderCall(Int), stage(SlotRecluster.Stage) }
+private enum Trigger { case never, beforeStart, embedderCall(Int), stage(SlotRecluster.Stage), report(SlotRecluster.Stage, completed: Int) }
 
-/// Runs `sixPieces` in its own task, cancels it at `trigger` and returns the outcome and the log. The embedder ignores
-/// cancellation and answers every time, which is the case the issue is about.
-private func run(_ trigger: Trigger, batchSize: Int = 2) async -> (result: Result<SlotRecluster.Outcome, Error>, log: Log) {
+/// Runs `spans` in its own task, cancels it at `trigger` and returns the outcome and the log. The embedder ignores
+/// cancellation and answers every time, which is the case the issue is about; `row` is what it answers with.
+private func run(_ trigger: Trigger, spans: [SlotRecluster.Span] = sixPieces, batchSize: Int = 2,
+                 row: [Float] = [1, 0.1]) async -> (result: Result<SlotRecluster.Outcome, Error>, log: Log) {
     let log = Log()
     let task = Task { () throws -> SlotRecluster.Outcome in
         if case .beforeStart = trigger { while !Task.isCancelled { await Task.yield() } }
         return try await SlotRecluster.run(
-            spans: sixPieces, slotCount: 8, settings: .init(batchSize: batchSize),
+            spans: spans, slotCount: 8, settings: .init(batchSize: batchSize),
             embed: { ranges in
                 let call = log.batch(ranges.count)
                 if case .embedderCall(let n) = trigger, n == call { cancelCurrentTask() }
-                return ranges.map { _ in [1, 0.1] }
+                return ranges.map { _ in row }
             },
             progress: { p in
                 log.report(p)
-                if case .stage(let s) = trigger, s == p.stage { cancelCurrentTask() }
+                switch trigger {
+                case .stage(let s) where s == p.stage: cancelCurrentTask()
+                case .report(let s, let c) where s == p.stage && c == p.completed: cancelCurrentTask()
+                default: break
+                }
             })
     }
     if case .beforeStart = trigger { task.cancel() }
     return (await task.result, log)
 }
 
-private func wasCancelled(_ result: Result<SlotRecluster.Outcome, Error>) -> Bool {
+private func wasCancelled<T>(_ result: Result<T, Error>) -> Bool {
     if case .failure(let error) = result { return error is CancellationError }
     return false
+}
+
+/// Runs `body` in a task that is already cancelled: a function with a checkpoint throws, one without returns.
+private func cancelledTaskThrows<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async -> Bool {
+    let task = Task { () throws -> T in
+        while !Task.isCancelled { await Task.yield() }
+        return try body()
+    }
+    task.cancel()
+    return wasCancelled(await task.result)
 }
 
 @Suite struct CancellationTests {
@@ -57,8 +72,15 @@ private func wasCancelled(_ result: Result<SlotRecluster.Outcome, Error>) -> Boo
         #expect(log.batches.isEmpty)
     }
 
-    /// With three batches, cancelling inside the first call stops the run: an embedder that ignores cancellation is not
-    /// asked again.
+    /// Cancelled from the progress report after the first of three batches: the embedder is not asked again.
+    /// Mutation: SlotRecluster.run, the check before the embedder call -> removed -> RED (a second batch is requested).
+    @Test func aRunCancelledBetweenBatchesAsksForNoMore() async {
+        let (result, log) = await run(.report(.embedding, completed: 2))
+        #expect(wasCancelled(result))
+        #expect(log.batches == [2])
+    }
+
+    /// Cancelling inside the first call stops the run: an embedder that ignores cancellation is not asked again.
     @Test func noBatchIsRequestedAfterACancelledCall() async {
         let (result, log) = await run(.embedderCall(1))
         #expect(wasCancelled(result))
@@ -74,38 +96,62 @@ private func wasCancelled(_ result: Result<SlotRecluster.Outcome, Error>) -> Boo
         #expect(!log.stages.contains(.clustering))
     }
 
-    /// Mutation: SlotRecluster.cluster, the per-slot check -> removed -> RED (merging starts).
-    @Test func aRunCancelledWhileClusteringStartsNoMerge() async {
-        let (result, log) = await run(.stage(.clustering))
+    /// A cancelled run reports CancellationError, not the validation error of the answer it no longer wants.
+    /// Mutation: SlotRecluster.run, the check after the embedder call -> removed -> RED (badEmbedding is thrown).
+    @Test func aCancelledRunDoesNotValidateTheLastAnswer() async {
+        let (result, _) = await run(.embedderCall(1), batchSize: 256, row: [0, 0])
         #expect(wasCancelled(result))
-        #expect(!log.stages.contains(.merging))
     }
 
-    /// Mutation: SlotRecluster.merge, the per-round check -> removed -> RED (assembling starts).
-    @Test func aRunCancelledWhileMergingStartsNoAssembly() async {
-        let (result, log) = await run(.stage(.merging))
-        #expect(wasCancelled(result))
-        #expect(!log.stages.contains(.assembling))
+    /// Cancelled at the start report of a stage, a run does no work of that stage and starts no later one. The timeline
+    /// is empty so that no checkpoint inside a stage can be the one that stops it.
+    /// Mutation: SlotRecluster.run, the check after each stage report -> removed -> RED (the next stage starts).
+    @Test func aRunCancelledAtAStageStartStartsNoWork() async {
+        let next: [(SlotRecluster.Stage, SlotRecluster.Stage)] = [(.clustering, .merging), (.merging, .assembling), (.assembling, .finished)]
+        for (stage, after) in next {
+            let (result, log) = await run(.stage(stage), spans: [])
+            #expect(wasCancelled(result), "cancelled at \(stage)")
+            #expect(!log.stages.contains(after), "\(after) started after cancel at \(stage)")
+        }
     }
 
-    /// Mutation: SlotRecluster.assemble, the per-span check -> removed -> RED (an Outcome is returned).
-    @Test func aRunCancelledWhileAssemblingReturnsNoResult() async {
-        let (result, _) = await run(.stage(.assembling))
+    /// The last report is the last checkpoint: cancelled there, no result is returned.
+    /// Mutation: SlotRecluster.run, the check after the `.finished` report -> removed -> RED (an Outcome is returned).
+    @Test func aRunCancelledJustBeforeItReturnsReturnsNoResult() async {
+        let (result, _) = await run(.stage(.finished))
         #expect(wasCancelled(result))
+    }
+
+    private let units: [SlotRecluster.Unit] = [.init(slot: 0, start: 0, end: 6), .init(slot: 0, start: 7, end: 13)]
+    private let rows: [[Float]] = [[1, 0], [1, 0]]
+
+    /// Mutation: SlotRecluster.cluster, the per-slot check -> removed -> RED (the step returns).
+    @Test func aClusterStepInACancelledTaskThrows() async {
+        let (units, rows) = (units, rows)
+        let thrown = await cancelledTaskThrows { try SlotRecluster.cluster(units: units, unit: rows, slotCount: 8, settings: .init()).saturated }
+        #expect(thrown)
+    }
+
+    /// Mutation: SlotRecluster.merge, the per-round check -> removed -> RED (the step returns).
+    @Test func aMergeStepInACancelledTaskThrows() async {
+        let (units, rows) = (units, rows)
+        let thrown = await cancelledTaskThrows { try SlotRecluster.merge([0, 0], unit: rows, units: units, cosine: 0.7) }
+        #expect(thrown)
+    }
+
+    /// Mutation: SlotRecluster.assemble, the per-span check -> removed -> RED (the step returns).
+    @Test func anAssembleStepInACancelledTaskThrows() async {
+        let (units, rows) = (units, rows)
+        let spans: [SlotRecluster.Span] = [.init(slot: 0, start: 0, end: 6), .init(slot: 0, start: 7, end: 13)]
+        let thrown = await cancelledTaskThrows { try SlotRecluster.assemble(spans: spans, units: units, unit: rows, labels: [0, 0]) }
+        #expect(thrown)
     }
 
     /// Mutation: SlotRecluster.split, the per-k check -> removed -> RED (the split returns).
     @Test func aSplitInACancelledTaskThrows() async {
         let x: [[Float]] = [[1, 0], [1, 0.05], [0, 1], [0.05, 1]]
-        let task = Task { () throws -> Int in
-            while !Task.isCancelled { await Task.yield() }
-            return try SlotRecluster.split(x, seconds: [6, 6, 6, 6], settings: .init()).k
-        }
-        task.cancel()
-        let result = await task.result
-        var cancelled = false
-        if case .failure(let error) = result { cancelled = error is CancellationError }
-        #expect(cancelled)
+        let thrown = await cancelledTaskThrows { try SlotRecluster.split(x, seconds: [6, 6, 6, 6], settings: .init()).k }
+        #expect(thrown)
     }
 
     @Test func anUncancelledRunCompletes() async throws {
@@ -121,14 +167,14 @@ private func wasCancelled(_ result: Result<SlotRecluster.Outcome, Error>) -> Boo
         .init(stage: stage, completed: completed, total: 6)
     }
 
-    /// The oracle is the literal list: planned, the embedded count after each batch, then each later stage as it starts.
+    /// The oracle is the literal list: planned, the embedded count after each batch, each later stage as it starts, finished.
     /// Mutation: SlotRecluster.run, `report(.embedding, vectors.count)` -> `part.count` -> RED (2, 2, 2).
     /// Mutation: SlotRecluster.run, `report(.planned, ...)` -> removed -> RED.
     @Test func progressReportsEachStageInOrderAndEmbeddedCountsUp() async throws {
         let (result, log) = await run(.never)
         _ = try result.get()
         let expected = [p(.planned, 6), p(.embedding, 2), p(.embedding, 4), p(.embedding, 6),
-                        p(.clustering, 0), p(.merging, 0), p(.assembling, 0)]
+                        p(.clustering, 0), p(.merging, 0), p(.assembling, 0), p(.finished, 6)]
         #expect(log.reports == expected)
     }
 
@@ -140,6 +186,17 @@ private func wasCancelled(_ result: Result<SlotRecluster.Outcome, Error>) -> Boo
         #expect(uneven.batches == [4, 2])
         let (_, byDefault) = await run(.never, batchSize: SlotRecluster.Settings().batchSize)
         #expect(byDefault.batches == [6])
+    }
+
+    /// An empty timeline: with the validation removed `run` returns an empty outcome instead of looping on a zero batch.
+    /// Mutation: SlotRecluster.plan, the `batchSize` row -> `true` -> RED (no error is thrown).
+    @Test func aBatchSizeBelowOneIsRefused() async {
+        for size in [0, -5] {
+            await #expect(throws: SlotRecluster.SplitError.invalidSetting("batchSize")) {
+                _ = try await SlotRecluster.run(spans: [], slotCount: 8, settings: .init(batchSize: size),
+                                                embed: { r in r.map { _ in [1, 0] } })
+            }
+        }
     }
 
     @Test func aHugeBatchSizeIsOneCallNotAnOverflow() async throws {

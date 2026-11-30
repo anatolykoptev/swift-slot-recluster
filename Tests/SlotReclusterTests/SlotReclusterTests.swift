@@ -656,7 +656,6 @@ private func unreachedEmbedder(_ calls: Calls) -> SlotRecluster.Embed {
             ("mergeCosine", S(mergeCosine: .nan)), ("mergeCosine", S(mergeCosine: 1.01)),
             ("minUnitSeconds", S(minUnitSeconds: -1)), ("minUnitSeconds", S(minUnitSeconds: .nan)),
             ("maxUnitSeconds", S(maxUnitSeconds: -1)), ("maxUnitSeconds", S(maxUnitSeconds: .nan)), ("maxUnitSeconds", S(maxUnitSeconds: .infinity)),
-            ("batchSize", S(batchSize: 0)), ("batchSize", S(batchSize: -5)),
         ]
         for (field, settings) in cases {
             await refuses(.invalidSetting(field), spans: spans, settings: settings)

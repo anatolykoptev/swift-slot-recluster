@@ -117,13 +117,15 @@ public enum SlotRecluster {
         case merging
         /// The timeline is being cut into segments.
         case assembling
+        /// The result is complete and about to be returned.
+        case finished
 
         public static func < (a: Stage, b: Stage) -> Bool { a.rawValue < b.rawValue }
     }
 
     /// One progress report. `total` is the number of pieces (`plan`'s count) in every report. `completed` is the number
-    /// of pieces embedded so far in an `.embedding` report and `total` in `.planned`; the later stages report 0 when
-    /// they start. Reports never go backwards: the stage never decreases, and within `.embedding` `completed`
+    /// of pieces embedded so far in an `.embedding` report and `total` in `.planned` and `.finished`; the stages between
+    /// report 0 when they start. Reports never go backwards: the stage never decreases, and within `.embedding` `completed`
     /// strictly increases up to `total`.
     public struct Progress: Equatable, Sendable {
         public var stage: Stage
@@ -229,40 +231,52 @@ public enum SlotRecluster {
     /// `slotCount` is the diarizer's number of output slots (8 for Nemotron 3): the head is saturated when that many are in use.
     /// The input is checked by `plan` before the embedder is called; its errors are thrown here too.
     ///
-    /// Cancellation: `run` checks `Task.checkCancellation()` before and after every embedder call and at bounded
-    /// checkpoints in every later stage (once per slot, per merge round, per span), so an embedder that ignores
-    /// cancellation is not asked for another batch and no `Outcome` is returned: `CancellationError` is thrown.
+    /// Cancellation is cooperative: `run` checks `Task.checkCancellation()` before and after every embedder call, right
+    /// after the report that starts each later stage (and after the last one, `.finished`, just before the `Outcome`
+    /// is returned), and at bounded checkpoints inside those stages (once per slot, per k of a split, per merge round
+    /// and per span). An embedder that ignores cancellation is therefore not asked for another batch and no `Outcome`
+    /// is returned: `CancellationError` is thrown. An error the embedder itself throws propagates unchanged.
     /// `progress`, when given, receives a report as each stage starts and after every embedded batch.
     public static func run(spans: [Span], slotCount: Int, settings: Settings, embed: Embed,
-                           progress: ProgressHandler? = nil) async throws -> Outcome {
+                           progress: ProgressHandler?) async throws -> Outcome {
         let units = try plan(spans: spans, slotCount: slotCount, settings: settings)
-        let report = { (stage: Stage, completed: Int) in
+        let report = { (stage: Stage, completed: Int) throws in
             progress?(Progress(stage: stage, completed: completed, total: units.count))
+            // Every stage after embedding: no work starts, and no result is returned, once the task is cancelled.
+            if stage >= .clustering { try Task.checkCancellation() } // checkpoint: after report
         }
-        report(.planned, units.count)
+        try report(.planned, units.count)
         var vectors: [[Float]] = []
-        let batch = max(1, settings.batchSize)   // `plan` refuses less than 1; the clamp keeps the loop finite regardless
+        let batch = settings.batchSize
         var from = 0
         while from < units.count {
-            try Task.checkCancellation() // checkpoint: before embed
             // Compared before the addition: a batch size near Int.max must not overflow.
             let end = batch >= units.count - from ? units.count : from + batch
             let part = units[from..<end]
-            let got = try await embed(part.map { $0.start..<$0.end })
+            let ranges = part.map { $0.start..<$0.end }
+            try Task.checkCancellation() // checkpoint: before embed
+            let got = try await embed(ranges)
             try Task.checkCancellation() // checkpoint: after embed
             guard got.count == part.count else { throw SplitError.embeddingCount(asked: part.count, got: got.count) }
             vectors += got
             from = end
-            report(.embedding, vectors.count)
+            try report(.embedding, vectors.count)
         }
         let unit = try unitRows(vectors)
-        report(.clustering, 0)
+        try report(.clustering, 0)
         let (split, saturated) = try cluster(units: units, unit: unit, slotCount: slotCount, settings: settings)
-        report(.merging, 0)
+        try report(.merging, 0)
         let labels = try merge(split, unit: unit, units: units, cosine: settings.mergeCosine)
-        report(.assembling, 0)
+        try report(.assembling, 0)
         let segments = try assemble(spans: spans, units: units, unit: unit, labels: labels)
-        return Outcome(segments: segments, units: units.count, saturated: saturated, speakers: Set(segments.map(\.speaker)).count)
+        let outcome = Outcome(segments: segments, units: units.count, saturated: saturated, speakers: Set(segments.map(\.speaker)).count)
+        try report(.finished, units.count)
+        return outcome
+    }
+
+    /// `run` without a progress handler: the signature of earlier releases, kept so a reference to it keeps compiling.
+    public static func run(spans: [Span], slotCount: Int, settings: Settings, embed: Embed) async throws -> Outcome {
+        try await run(spans: spans, slotCount: slotCount, settings: settings, embed: embed, progress: nil)
     }
 
     /// The embeddings as unit rows, in one pass per row: the width is checked against the first row, the squared norm is

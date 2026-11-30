@@ -192,19 +192,19 @@ mutant assemble-degenerate-error "$SRC" \
 mutant plan-setting-batchSize "$SRC" \
   '("batchSize", settings.batchSize >= 1)' \
   '("batchSize", true)' \
-  settingsOutsideTheirDomainAreRefusedBeforeEmbedding
+  aBatchSizeBelowOneIsRefused
 mutant defaults-table-batch-size "$SRC" \
   'batchSize: Int = 256' \
   'batchSize: Int = 128' \
   theDefaultsTableMatchesSettings
 mutant batch-size-used "$SRC" \
-  'let batch = max(1, settings.batchSize)' \
+  'let batch = settings.batchSize' \
   'let batch = 256' \
   batchSizeSetsTheRangesPerEmbedderCall
 mutant cancel-before-embed "$SRC" \
   'try Task.checkCancellation() // checkpoint: before embed' \
   '_ = 0' \
-  aRunCancelledBeforeItStartsAsksForNoBatch
+  aRunCancelledBetweenBatchesAsksForNoMore
 mutant cancel-after-embed "$SRC" \
   'try Task.checkCancellation() // checkpoint: after embed' \
   '_ = 0' \
@@ -212,7 +212,7 @@ mutant cancel-after-embed "$SRC" \
 mutant cancel-cluster-slot "$SRC" \
   'try Task.checkCancellation() // checkpoint: slot' \
   '_ = 0' \
-  aRunCancelledWhileClusteringStartsNoMerge
+  aClusterStepInACancelledTaskThrows
 mutant cancel-split-k "$SRC" \
   'try Task.checkCancellation() // checkpoint: split k' \
   '_ = 0' \
@@ -220,19 +220,27 @@ mutant cancel-split-k "$SRC" \
 mutant cancel-merge-round "$SRC" \
   'try Task.checkCancellation() // checkpoint: merge round' \
   '_ = 0' \
-  aRunCancelledWhileMergingStartsNoAssembly
+  aMergeStepInACancelledTaskThrows
 mutant cancel-assemble-span "$SRC" \
   'try Task.checkCancellation() // checkpoint: span' \
   '_ = 0' \
-  aRunCancelledWhileAssemblingReturnsNoResult
+  anAssembleStepInACancelledTaskThrows
 mutant progress-embedded-cumulative "$SRC" \
-  'report(.embedding, vectors.count)' \
-  'report(.embedding, part.count)' \
+  'try report(.embedding, vectors.count)' \
+  'try report(.embedding, part.count)' \
   progressReportsEachStageInOrderAndEmbeddedCountsUp
 mutant progress-planned "$SRC" \
-  'report(.planned, units.count)' \
+  'try report(.planned, units.count)' \
   '_ = 0' \
   progressReportsEachStageInOrderAndEmbeddedCountsUp
+mutant cancel-after-report "$SRC" \
+  'if stage >= .clustering { try Task.checkCancellation() } // checkpoint: after report' \
+  '_ = 0' \
+  aRunCancelledAtAStageStartStartsNoWork
+mutant cancel-before-return "$SRC" \
+  'if stage >= .clustering { try Task.checkCancellation() } // checkpoint: after report' \
+  'if stage >= .clustering && stage < .finished { try Task.checkCancellation() }' \
+  aRunCancelledJustBeforeItReturnsReturnsNoResult
 # ---------------------------------------------------------------------------------------------------------------------
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/slot-mutants.XXXXXX")"

@@ -88,7 +88,7 @@ unit length within Float precision.
 `run` honours task cancellation: it checks before and after every embedder call and between the later steps, throws
 `CancellationError` and returns no result, even if your embedder ignores cancellation. The embedder is called serially,
 at most `Settings.batchSize` ranges (default 256) per call. Pass `progress:` to follow a run (`planned`, then
-`embedding` after each batch, then `clustering`, `merging`, `assembling`); it is optional, so existing calls compile unchanged.
+`embedding` after each batch, then `clustering`, `merging`, `assembling`, `finished`); it is optional, and the four-argument `run` of earlier releases is kept, so existing calls and function references compile unchanged. Cancellation is cooperative: it is noticed at the next checkpoint, and an error your embedder throws propagates unchanged.
 `Settings`, `Span`, `Segment`, `Unit`, `Outcome` and `Progress` are `Sendable`.
 
 ## How it works
