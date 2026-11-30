@@ -48,6 +48,76 @@ private func report(_ m: Meeting, _ out: SlotRecluster.Outcome) -> (speakers: In
     return (truths.count, truths.values.filter { $0.count > 1 }.count)
 }
 
+/// A tiny deterministic generator for the property tests. It lives in the test target only; the library has no PRNG.
+private struct Lcg {
+    private var state: UInt64
+
+    init(seed: UInt64) { self.state = seed }
+
+    mutating func next() -> UInt64 {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return state
+    }
+
+    mutating func int(_ upper: Int) -> Int { Int(next() % UInt64(upper)) }
+
+    mutating func value(from lower: Double, to upper: Double) -> Double {
+        lower + (upper - lower) * Double(next() >> 11) / 9007199254740992.0
+    }
+}
+
+/// A non-overlapping, time-ordered synthetic timeline with short, medium and long spans. The seed fixes every choice.
+private func generatedMeeting(seed: UInt64) -> Meeting {
+    var random = Lcg(seed: seed)
+    var segs: [Meeting.Seg] = []
+    var t = 0.0
+    for _ in 0..<48 {
+        let duration: Double
+        switch random.int(6) {
+        case 0: duration = random.value(from: 0.4, to: 1.4)   // too short to embed
+        case 1, 2: duration = random.value(from: 2, to: 6)
+        default: duration = random.value(from: 8, to: 18)     // long enough to be cut into pieces
+        }
+        let end = t + duration
+        let slot = random.int(8)
+        let speaker = random.int(10)
+        segs.append(.init(slot: slot, start: t, end: end, speaker: speaker))
+        t = end + random.value(from: 0.2, to: 1.5)
+    }
+    return Meeting(segs: segs)
+}
+
+/// Asserts that output segments partition every input span exactly: ordered pieces, no gaps, no overlaps, no time lost.
+private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [SlotRecluster.Segment]) {
+    let tolerance = 1e-6
+    var used = Set<Int>()
+    for span in spans {
+        let covering = segments.enumerated().filter {
+            min($0.element.end, span.end) - max($0.element.start, span.start) > tolerance
+        }
+        #expect(!covering.isEmpty)
+        var cursor = span.start
+        for (index, segment) in covering {
+            used.insert(index)
+            #expect(segment.start >= span.start - tolerance)
+            #expect(segment.end <= span.end + tolerance)
+            #expect(abs(segment.start - cursor) < tolerance * 10)
+            #expect(segment.end > segment.start)
+            cursor = segment.end
+        }
+        #expect(abs(cursor - span.end) < tolerance * 10)
+    }
+    #expect(used.count == segments.count)
+
+    let inputSeconds = spans.reduce(0.0) { $0 + $1.end - $1.start }
+    let outputSeconds = segments.reduce(0.0) { $0 + $1.end - $1.start }
+    #expect(abs(inputSeconds - outputSeconds) < tolerance * 100)
+    let ordered = segments.sorted { $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start }
+    for (before, after) in zip(ordered, ordered.dropFirst()) {
+        #expect(after.start >= before.end - tolerance)
+    }
+}
+
 @Suite struct SlotReclusterTests {
     /// Twelve voices on eight slots: slots 0-3 are shared by two people each, slots 4-7 hold one. The head is saturated
     /// (all eight slots in use), so the shared slots are split and no output speaker mixes two people. This is the
@@ -93,16 +163,17 @@ private func report(_ m: Meeting, _ out: SlotRecluster.Outcome) -> (speakers: In
         #expect(report(m, out).speakers == 6)
     }
 
-    /// One person on a slot of a saturated head: k-means still finds two clusters in the noise, their centroids are
-    /// nearly the same direction (cosine well above 0.6), so the split is refused.
-    /// Mutation: SlotRecluster.split, delete the `distinct` guard -> RED (the lone speaker is cut in two).
-    @Test func aSlotOfOnePersonIsNotSplit() async throws {
-        var segs: [Meeting.Seg] = []
-        for slot in 0..<8 { segs += turns(slot, slot, from: Double(slot) * 40, count: 6) }
-        let m = Meeting(segs: segs.sorted { $0.start < $1.start })
-        let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: m.embed)
-        #expect(out.saturated)
-        #expect(report(m, out).speakers == 8)
+    /// One voice's small embedding variation still lets k-means form two groups, but their centroids are nearly the
+    /// same direction (cosine well above 0.6), so the distinctness rule refuses the split. This tests `split` directly:
+    /// a run-level assertion can hide the damage because the merge joins the two near-identical groups again.
+    /// Mutation: SlotRecluster.split, delete the `distinct` guard -> RED (`k` becomes 2).
+    @Test func aSlotOfOnePersonIsNotSplit() {
+        let x: [[Float]] = [15, -15, 14, -14, 16, -16].map { degrees in
+            let radians = Double(degrees) * Double.pi / 180
+            return SlotRecluster.normalized([Float(cos(radians)), Float(sin(radians))])
+        }
+        let (_, k) = SlotRecluster.split(x, seconds: [Double](repeating: 6, count: x.count), settings: SlotRecluster.Settings())
+        #expect(k == 1)
     }
 
     /// A voice that holds under 3 % of its slot (or under 2 s) is not a cluster of its own, whatever its embedding says.
@@ -285,6 +356,36 @@ private func report(_ m: Meeting, _ out: SlotRecluster.Outcome) -> (speakers: In
         let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: m.embed)
         #expect(!out.saturated)
         #expect(report(m, out).speakers == 8)   // slot 0 stays one voice: 6 slots of one person + slot 0 + the stray one
+    }
+
+    /// Property over three fixed seeds: whatever the clustering decisions are, the output partitions the input time
+    /// exactly. Ordered sub-segments meet at their boundaries; no time is duplicated, lost or invented.
+    @Test func generatedMeetingsCoverTheirInputTimeExactly() async throws {
+        for seed: UInt64 in [11, 29, 57] {
+            let m = generatedMeeting(seed: seed)
+            let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: m.embed)
+            expectExactTimeCoverage(spans: m.spans, segments: out.segments)
+        }
+    }
+
+    /// Property over three fixed seeds: speaker ids are dense from zero, and every voice with embedded speech carries
+    /// one finite centroid of unit length on all its segments.
+    @Test func generatedMeetingsHaveDenseSpeakersAndUnitCentroids() async throws {
+        for seed: UInt64 in [11, 29, 57] {
+            let m = generatedMeeting(seed: seed)
+            let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: m.embed)
+            let ids = Set(out.segments.map(\.speaker)).sorted()
+            #expect(ids == Array(0..<out.speakers))
+            var centroids: [Int: [Float]] = [:]
+            for segment in out.segments where !segment.embedding.isEmpty {
+                let finite = segment.embedding.allSatisfy { $0.isFinite }
+                #expect(finite)
+                let norm = segment.embedding.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
+                #expect(abs(norm - 1) < 1e-4)
+                if let seen = centroids[segment.speaker] { #expect(seen == segment.embedding) }
+                centroids[segment.speaker] = segment.embedding
+            }
+        }
     }
 
     /// An embedder that returns a NaN, an infinity or a vector of another length is an error, not an input: clustering it
