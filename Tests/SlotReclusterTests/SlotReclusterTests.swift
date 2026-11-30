@@ -257,6 +257,17 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
         #expect(out.segments.map { [$0.start, $0.end] } == [[0, 1], [2, 2.9], [4, 4.8]])
     }
 
+    /// A slot with nothing long enough to embed gets a voice of its own, apart from the voices of embedded slots.
+    /// Mutation: SlotRecluster.assemble, `spareBase = (labels.max() ?? -1) + 1` -> `0` -> RED (it shares speaker 0 with slot 0).
+    @Test func aSlotWithNothingToEmbedIsNotMistakenForAnEmbeddedSpeaker() async throws {
+        let m = Meeting(segs: [.init(slot: 0, start: 0, end: 10, speaker: 0), .init(slot: 1, start: 20, end: 20.9, speaker: 1)])
+        let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: m.embed)
+        #expect(out.units == 1)
+        #expect(out.speakers == 2)
+        #expect(out.segments[0].speaker != out.segments[1].speaker)
+        #expect(out.segments[1].embedding.isEmpty)
+    }
+
     @Test func anEmbedderThatAnswersWithTheWrongCountIsAnError() async {
         let spans: [SlotRecluster.Span] = [.init(slot: 0, start: 0, end: 10)]
         await #expect(throws: SlotRecluster.SplitError.embeddingCount(asked: 1, got: 0)) {
@@ -298,7 +309,33 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
             return [Float(cos(radians)), Float(sin(radians))]
         }
         let (labels, _) = SlotRecluster.sphericalKMeans(x, k: 2)
-        #expect(labels == [1, 1, 1, 0, 0, 0])
+        // Membership, not cluster ids: {10, 55, 60} degrees against {95, 140, 165}.
+        #expect(labels[0] == labels[1] && labels[1] == labels[2])
+        #expect(labels[3] == labels[4] && labels[4] == labels[5])
+        #expect(labels[0] != labels[3])
+    }
+
+    /// A tie in the farthest-point seeding goes to the lower index, so the result is deterministic: from the first centre
+    /// (1, 0) the vectors (0, 1) and (0, -1) are equally far, and (0, 1) is chosen, which leaves (0, -1) with the first centre.
+    /// Mutation: SlotRecluster.argmax, `s > bestScore` -> `>=` -> RED (the later vector is taken, labels [0, 0, 1]).
+    @Test func sphericalKMeansBreaksSeedTiesTowardTheLowerIndex() {
+        let x: [[Float]] = [[1, 0], [0, 1], [0, -1]]
+        let (labels, _) = SlotRecluster.sphericalKMeans(x, k: 2)
+        #expect(labels[0] == labels[2])
+        #expect(labels[0] != labels[1])
+    }
+
+    /// The cap on clusters per slot is the caller's: three well-separated voices (0, 120 and 240 degrees) split into three
+    /// with the default cap and into two when `maxClusters` is 2. Without the cap the split would keep going.
+    /// Mutation: SlotRecluster.split, bound `min(settings.maxClusters, x.count)` -> `x.count` -> RED (k becomes 3 under a cap of 2).
+    @Test func theCallersClusterCapBoundsTheSplit() {
+        let x: [[Float]] = [0, 120, 240].flatMap { degrees -> [[Float]] in
+            let radians = Double(degrees) * Double.pi / 180
+            return (0..<3).map { _ in [Float(cos(radians)), Float(sin(radians))] }
+        }
+        let seconds = [Double](repeating: 6, count: x.count)
+        #expect(SlotRecluster.split(x, seconds: seconds, settings: SlotRecluster.Settings()).k == 3)
+        #expect(SlotRecluster.split(x, seconds: seconds, settings: SlotRecluster.Settings(maxClusters: 2)).k == 2)
     }
 
     /// A long segment is cut into pieces and each piece is labelled on its own: one segment of 20 s whose first half is one
