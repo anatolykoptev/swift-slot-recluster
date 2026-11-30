@@ -17,6 +17,15 @@ jobs:
       - run: swift --version
       - run: swift build -c release
       - run: swift test
+  mutants:
+    # Every guard has a named mutant in scripts/mutants.sh that the tests must kill; see CONTRIBUTING.md.
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/mutants.sh
   standards:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
