@@ -68,7 +68,7 @@ public enum SlotRecluster {
         }
     }
 
-    /// One segment of the diarizer's timeline: a slot speaking from `start` to `end` seconds. Spans must not overlap.
+    /// One segment of the diarizer's timeline: a slot speaking from `start` to `end` seconds. Spans of one slot must not overlap (`plan` checks it).
     public struct Span: Equatable, Sendable {
         public var slot: Int
         public var start: Double
@@ -109,16 +109,73 @@ public enum SlotRecluster {
         /// A vector with a NaN or infinite value, or of another length than the first: the embedder is broken, and
         /// clustering it would give a confident wrong answer.
         case badEmbedding(index: Int)
+        /// `slotCount` is not positive.
+        case invalidSlotCount(Int)
+        /// The span at `index` has a NaN or infinite endpoint (its duration is not finite), or does not end after it starts.
+        case invalidSpan(index: Int)
+        /// The slot of the span at `index` is outside `0..<slotCount`.
+        case slotOutOfRange(index: Int)
+        /// The spans at these indices of the input share a slot and overlap in time (nested spans included).
+        case overlappingSpans(first: Int, second: Int)
+        /// The named `Settings` field is outside its domain.
+        case invalidSetting(String)
+        /// The settings and spans ask for more than `maxPieces` pieces to embed.
+        case tooManyPieces
+        /// The pieces of one voice point in opposite directions and their weighted centroid cancels out: it has no
+        /// direction to report. The embedder's output cannot be trusted for this recording; keep the diarizer's labels.
+        case degenerateCentroid
     }
 
-    /// The pieces to embed: every segment of `minUnitSeconds` or more, cut into equal pieces of at most `maxUnitSeconds`.
-    public static func units(for spans: [Span], settings: Settings) -> [Unit] {
+    /// The most pieces one run embeds. A two-hour meeting has a few thousand.
+    public static let maxPieces = 100_000
+
+    /// The checked planning step: validates the settings, `slotCount` and the timeline, then returns the pieces to embed:
+    /// every segment of `minUnitSeconds` or more, cut into equal pieces of at most `maxUnitSeconds`. Every check passes
+    /// before the `Unit` array is allocated, and `run` calls the embedder only after this succeeds. Spans may come in any order, but spans of
+    /// one slot must not overlap (touching is fine); spans of different slots may overlap, that is the diarizer's overlap.
+    public static func plan(spans: [Span], slotCount: Int, settings: Settings) throws -> [Unit] {
+        let fields: [(name: String, valid: Bool)] = [
+            ("maxCosine", settings.maxCosine.isFinite && (-1...1).contains(settings.maxCosine)),
+            ("minClusterSeconds", settings.minClusterSeconds.isFinite && settings.minClusterSeconds >= 0),
+            ("minClusterShare", settings.minClusterShare.isFinite && (0...1).contains(settings.minClusterShare)),
+            ("maxClusters", settings.maxClusters >= 1),
+            ("mergeCosine", settings.mergeCosine.isFinite && (-1...1).contains(settings.mergeCosine)),
+            ("minUnitSeconds", settings.minUnitSeconds.isFinite && settings.minUnitSeconds >= 0),
+            ("maxUnitSeconds", settings.maxUnitSeconds.isFinite && settings.maxUnitSeconds > 0),
+        ]
+        if let bad = fields.first(where: { !$0.valid }) { throw SplitError.invalidSetting(bad.name) }
+        guard slotCount > 0 else { throw SplitError.invalidSlotCount(slotCount) }
+        var bySlot: [Int: [Int]] = [:]
+        var pieces = 0
+        var counts: [Int] = []   // pieces per span, 0 for a span too short to embed
+        for (i, span) in spans.enumerated() {
+            guard (span.end - span.start).isFinite, span.end > span.start else {
+                throw SplitError.invalidSpan(index: i)
+            }
+            guard span.slot >= 0, span.slot < slotCount else { throw SplitError.slotOutOfRange(index: i) }
+            bySlot[span.slot, default: []].append(i)
+            let seconds = span.end - span.start
+            var n = 0
+            if seconds >= settings.minUnitSeconds {
+                // Compared as a Double before any Int conversion: a NaN (or an infinity) fails the guard instead of trapping.
+                // At least one piece: the quotient underflows to 0 for a huge maximum, and the span still takes one.
+                let wanted = max(1, (seconds / settings.maxUnitSeconds).rounded(.up))
+                guard wanted <= Double(maxPieces - pieces) else { throw SplitError.tooManyPieces }
+                n = Int(max(1, wanted))
+                pieces += n
+            }
+            counts.append(n)
+        }
+        for indices in bySlot.values {
+            let ordered = indices.sorted { (spans[$0].start, spans[$0].end, $0) < (spans[$1].start, spans[$1].end, $1) }
+            for (before, after) in zip(ordered, ordered.dropFirst()) where spans[after].start < spans[before].end {
+                throw SplitError.overlappingSpans(first: min(before, after), second: max(before, after))
+            }
+        }
         var out: [Unit] = []
-        for span in spans {
+        for (span, n) in zip(spans, counts) where n > 0 {
             let start = span.start
             let end = span.end
-            guard end - start >= settings.minUnitSeconds else { continue }
-            let n = max(1, Int(((end - start) / settings.maxUnitSeconds).rounded(.up)))
             for k in 0..<n {
                 out.append(Unit(slot: span.slot, start: start + (end - start) * Double(k) / Double(n),
                                 end: start + (end - start) * Double(k + 1) / Double(n)))
@@ -131,8 +188,9 @@ public enum SlotRecluster {
     /// on every segment of an embedded slot) out. A timeline with nothing long enough to embed comes back with one
     /// speaker per slot and no embeddings.
     /// `slotCount` is the diarizer's number of output slots (8 for Nemotron 3): the head is saturated when that many are in use.
+    /// The input is checked by `plan` before the embedder is called; its errors are thrown here too.
     public static func run(spans: [Span], slotCount: Int, settings: Settings, embed: Embed) async throws -> Outcome {
-        let units = units(for: spans, settings: settings)
+        let units = try plan(spans: spans, slotCount: slotCount, settings: settings)
         var vectors: [[Float]] = []
         let batch = 256
         var from = 0
@@ -143,17 +201,29 @@ public enum SlotRecluster {
             vectors += got
             from += batch
         }
-        for (i, v) in vectors.enumerated() where v.count != vectors[0].count || v.isEmpty || !v.allSatisfy(\.isFinite) {
-            throw SplitError.badEmbedding(index: i)
-        }
-        let (labels, saturated) = cluster(units: units, vectors: vectors, slotCount: slotCount, settings: settings)
-        let segments = assemble(spans: spans, units: units, vectors: vectors, labels: labels)
+        let unit = try unitRows(vectors)
+        let (labels, saturated) = cluster(units: units, unit: unit, slotCount: slotCount, settings: settings)
+        let segments = try assemble(spans: spans, units: units, unit: unit, labels: labels)
         return Outcome(segments: segments, units: units.count, saturated: saturated, speakers: Set(segments.map(\.speaker)).count)
     }
 
-    /// A cluster label per unit, and whether the head was saturated. Without saturation a slot is one cluster.
-    static func cluster(units: [Unit], vectors: [[Float]], slotCount: Int, settings: Settings) -> (labels: [Int], saturated: Bool) {
-        let unit = vectors.map(normalized)
+    /// The embeddings as unit rows, in one pass per row: the width is checked against the first row, the squared norm is
+    /// summed in Double (a Float one overflows for large finite values and underflows for small ones), and the row is
+    /// scaled by that length. A NaN or an infinity makes the sum non-finite, a zero row makes it zero: neither has a
+    /// direction, both are refused. Everything after this works on these rows.
+    static func unitRows(_ vectors: [[Float]]) throws -> [[Float]] {
+        try vectors.enumerated().map { i, v in
+            guard v.count == vectors[0].count else { throw SplitError.badEmbedding(index: i) }
+            let squares = squaredNorm(v)
+            guard squares.isFinite, squares > 0 else { throw SplitError.badEmbedding(index: i) }
+            let length = squares.squareRoot()
+            return v.map { Float(Double($0) / length) }
+        }
+    }
+
+    /// A cluster label per unit (`unit` holds the unit rows of `unitRows`), and whether the head was saturated. Without
+    /// saturation a slot is one cluster.
+    static func cluster(units: [Unit], unit: [[Float]], slotCount: Int, settings: Settings) -> (labels: [Int], saturated: Bool) {
         var bySlot: [Int: [Int]] = [:]
         for (i, u) in units.enumerated() { bySlot[u.slot, default: []].append(i) }
         let total = units.reduce(0.0) { $0 + $1.seconds }
@@ -188,9 +258,10 @@ public enum SlotRecluster {
         while true {
             let ids = Set(labels).sorted()
             guard ids.count > 1 else { break }
-            let centres = ids.map { id -> [Float] in
+            let centres = ids.map { id -> [Float]? in
                 let idx = labels.indices.filter { labels[$0] == id }
-                return centroid(of: idx.map { unit[$0] }, weights: idx.map { units[$0].seconds })
+                let rows = idx.map { unit[$0] }
+                return centroid(of: rows, weights: idx.map { units[$0].seconds })
             }
             var best: Float?
             var pair: (Int, Int)?
@@ -198,7 +269,9 @@ public enum SlotRecluster {
                 let left = sourceSlots[ids[a], default: []]
                 let right = sourceSlots[ids[b], default: []]
                 if !left.isDisjoint(with: right) { continue }
-                let c = dot(centres[a], centres[b])
+                // A cluster that cancels out has no direction: it joins nothing (whatever `mergeCosine` is), and `assemble` reports it.
+                guard let ca = centres[a], let cb = centres[b] else { continue }
+                let c = dot(ca, cb)
                 if best == nil || c > best! { best = c; pair = (ids[a], ids[b]) }
             } }
             guard let best, let pair, best >= cosine else { break }
@@ -261,12 +334,15 @@ public enum SlotRecluster {
 
     /// Segments of the timeline with their speakers. A span is cut where its pieces change label; a span with no embedded
     /// piece takes the nearest embedded unit of its slot; a slot with no embedded unit stays one speaker.
-    static func assemble(spans: [Span], units: [Unit], vectors: [[Float]], labels: [Int]) -> [Segment] {
+    static func assemble(spans: [Span], units: [Unit], unit: [[Float]], labels: [Int]) throws -> [Segment] {
         var members: [Int: [Int]] = [:]
         for (i, l) in labels.enumerated() { members[l, default: []].append(i) }
         var centroids: [Int: [Float]] = [:]
         for (l, idx) in members {
-            centroids[l] = centroid(of: idx.map { vectors[$0] }, weights: idx.map { units[$0].seconds })
+            guard let c = centroid(of: idx.map { unit[$0] }, weights: idx.map { units[$0].seconds }) else {
+                throw SplitError.degenerateCentroid
+            }
+            centroids[l] = c
         }
         var raw: [(start: Double, end: Double, label: Int)] = []
         var spare: [Int: Int] = [:]   // slot -> label for a slot with no embedded unit
@@ -332,23 +408,34 @@ public enum SlotRecluster {
         return sum
     }
 
-    /// `v` scaled to unit length; a zero vector stays zero.
-    static func normalized(_ v: [Float]) -> [Float] {
-        let norm = dot(v, v).squareRoot()
-        return norm > 0 ? v.map { $0 / norm } : v
+    /// The squared Euclidean norm of `v`, summed in Double: infinite or NaN when `v` holds an infinity or a NaN.
+    static func squaredNorm(_ v: [Float]) -> Double {
+        var squares = 0.0
+        for x in v { squares += Double(x) * Double(x) }
+        return squares
     }
 
-    /// The mean of the unit-length vectors weighted by seconds, as a unit-length vector.
-    static func centroid(of vectors: [[Float]], weights: [Double]) -> [Float] {
-        guard let width = vectors.first?.count, width > 0 else { return [] }
+    /// `v` scaled to unit length in Double; a zero vector stays zero.
+    static func normalized(_ v: [Float]) -> [Float] {
+        let length = squaredNorm(v).squareRoot()
+        return length > 0 ? v.map { Float(Double($0) / length) } : v
+    }
+
+    /// A centroid at or below this share of the total weight is a cancellation (rows of unit length add up to at most
+    /// the total weight), its direction is rounding noise. Float rows that are exact opposites cancel to about 1e-7.
+    static let cancellation = 1e-6
+
+    /// The mean of the unit-length rows weighted by seconds, as a unit-length vector; nil when the weighted sum cancels out.
+    static func centroid(of rows: [[Float]], weights: [Double]) -> [Float]? {
+        guard let width = rows.first?.count, width > 0 else { return [] }
         var sum = [Double](repeating: 0, count: width)
-        for (n, v) in vectors.enumerated() {
-            let u = normalized(v)
+        for (n, u) in rows.enumerated() {
             for i in 0..<width { sum[i] += Double(u[i]) * weights[n] }
         }
         var total = 0.0
         for x in sum { total += x * x }
         total = total.squareRoot()
-        return total > 0 ? sum.map { Float($0 / total) } : sum.map { Float($0) }
+        guard total > cancellation * weights.reduce(0, +) else { return nil }
+        return sum.map { Float($0 / total) }
     }
 }
