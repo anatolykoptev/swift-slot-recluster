@@ -55,9 +55,14 @@ public enum SlotRecluster {
         public var minUnitSeconds: Double
         /// A longer segment is cut into equal pieces of at most this long.
         public var maxUnitSeconds: Double
+        /// The most ranges one call to the `Embed` closure asks for. Fewer, larger calls suit a model with a per-call
+        /// cost; smaller ones give `run` more points to notice a cancellation and to report progress. At least 1.
+        /// 256 is this package's choice, not eDIAR's.
+        public var batchSize: Int
 
         public init(maxCosine: Float = 0.6, minClusterSeconds: Double = 2, minClusterShare: Double = 0.03,
-                    maxClusters: Int = 8, mergeCosine: Float = 0.7, minUnitSeconds: Double = 1.5, maxUnitSeconds: Double = 10) {
+                    maxClusters: Int = 8, mergeCosine: Float = 0.7, minUnitSeconds: Double = 1.5, maxUnitSeconds: Double = 10,
+                    batchSize: Int = 256) {
             self.maxCosine = maxCosine
             self.minClusterSeconds = minClusterSeconds
             self.minClusterShare = minClusterShare
@@ -65,6 +70,7 @@ public enum SlotRecluster {
             self.mergeCosine = mergeCosine
             self.minUnitSeconds = minUnitSeconds
             self.maxUnitSeconds = maxUnitSeconds
+            self.batchSize = batchSize
         }
     }
 
@@ -86,17 +92,49 @@ public enum SlotRecluster {
     }
 
     /// One piece of one segment that gets an embedding.
-    public struct Unit: Equatable {
+    public struct Unit: Equatable, Sendable {
         public var slot: Int
         public var start: Double
         public var end: Double
         public var seconds: Double { end - start }
     }
 
-    /// Embeds time ranges of the recording, one raw vector per range, in order.
+    /// Embeds time ranges of the recording, one raw vector per range, in order. `run` calls it serially: one call at a
+    /// time, the next only after the previous has returned, each with at most `Settings.batchSize` ranges, from the
+    /// task that called `run`. The closure may therefore keep unsynchronised state, or hand the work to an actor.
+    /// It is not `@Sendable`, so a closure that captures a non-Sendable model keeps compiling.
     public typealias Embed = ([Range<Double>]) async throws -> [[Float]]
 
-    public struct Outcome {
+    /// The stages of a run, in the order `run` reports them.
+    public enum Stage: Int, Comparable, Sendable {
+        /// The pieces to embed are known.
+        case planned
+        /// Pieces are being embedded.
+        case embedding
+        /// Slots are being split into voices.
+        case clustering
+        /// Voices are being merged across slots.
+        case merging
+        /// The timeline is being cut into segments.
+        case assembling
+
+        public static func < (a: Stage, b: Stage) -> Bool { a.rawValue < b.rawValue }
+    }
+
+    /// One progress report. `total` is the number of pieces (`plan`'s count) in every report. `completed` is the number
+    /// of pieces embedded so far in an `.embedding` report and `total` in `.planned`; the later stages report 0 when
+    /// they start. Reports never go backwards: the stage never decreases, and within `.embedding` `completed`
+    /// strictly increases up to `total`.
+    public struct Progress: Equatable, Sendable {
+        public var stage: Stage
+        public var completed: Int
+        public var total: Int
+    }
+
+    /// Receives progress reports, called from the task that called `run`, between the steps of the run.
+    public typealias ProgressHandler = (Progress) -> Void
+
+    public struct Outcome: Sendable {
         public var segments: [Segment]
         /// Units embedded, whether the head was saturated (every slot in use, the gate of the split), and the voices found.
         public var units: Int
@@ -142,6 +180,7 @@ public enum SlotRecluster {
             ("mergeCosine", settings.mergeCosine.isFinite && (-1...1).contains(settings.mergeCosine)),
             ("minUnitSeconds", settings.minUnitSeconds.isFinite && settings.minUnitSeconds >= 0),
             ("maxUnitSeconds", settings.maxUnitSeconds.isFinite && settings.maxUnitSeconds > 0),
+            ("batchSize", settings.batchSize >= 1),
         ]
         if let bad = fields.first(where: { !$0.valid }) { throw SplitError.invalidSetting(bad.name) }
         guard slotCount > 0 else { throw SplitError.invalidSlotCount(slotCount) }
@@ -189,20 +228,39 @@ public enum SlotRecluster {
     /// speaker per slot and no embeddings.
     /// `slotCount` is the diarizer's number of output slots (8 for Nemotron 3): the head is saturated when that many are in use.
     /// The input is checked by `plan` before the embedder is called; its errors are thrown here too.
-    public static func run(spans: [Span], slotCount: Int, settings: Settings, embed: Embed) async throws -> Outcome {
+    ///
+    /// Cancellation: `run` checks `Task.checkCancellation()` before and after every embedder call and at bounded
+    /// checkpoints in every later stage (once per slot, per merge round, per span), so an embedder that ignores
+    /// cancellation is not asked for another batch and no `Outcome` is returned: `CancellationError` is thrown.
+    /// `progress`, when given, receives a report as each stage starts and after every embedded batch.
+    public static func run(spans: [Span], slotCount: Int, settings: Settings, embed: Embed,
+                           progress: ProgressHandler? = nil) async throws -> Outcome {
         let units = try plan(spans: spans, slotCount: slotCount, settings: settings)
+        let report = { (stage: Stage, completed: Int) in
+            progress?(Progress(stage: stage, completed: completed, total: units.count))
+        }
+        report(.planned, units.count)
         var vectors: [[Float]] = []
-        let batch = 256
+        let batch = max(1, settings.batchSize)   // `plan` refuses less than 1; the clamp keeps the loop finite regardless
         var from = 0
         while from < units.count {
-            let part = units[from..<min(from + batch, units.count)]
+            try Task.checkCancellation() // checkpoint: before embed
+            // Compared before the addition: a batch size near Int.max must not overflow.
+            let end = batch >= units.count - from ? units.count : from + batch
+            let part = units[from..<end]
             let got = try await embed(part.map { $0.start..<$0.end })
+            try Task.checkCancellation() // checkpoint: after embed
             guard got.count == part.count else { throw SplitError.embeddingCount(asked: part.count, got: got.count) }
             vectors += got
-            from += batch
+            from = end
+            report(.embedding, vectors.count)
         }
         let unit = try unitRows(vectors)
-        let (labels, saturated) = cluster(units: units, unit: unit, slotCount: slotCount, settings: settings)
+        report(.clustering, 0)
+        let (split, saturated) = try cluster(units: units, unit: unit, slotCount: slotCount, settings: settings)
+        report(.merging, 0)
+        let labels = try merge(split, unit: unit, units: units, cosine: settings.mergeCosine)
+        report(.assembling, 0)
         let segments = try assemble(spans: spans, units: units, unit: unit, labels: labels)
         return Outcome(segments: segments, units: units.count, saturated: saturated, speakers: Set(segments.map(\.speaker)).count)
     }
@@ -221,9 +279,9 @@ public enum SlotRecluster {
         }
     }
 
-    /// A cluster label per unit (`unit` holds the unit rows of `unitRows`), and whether the head was saturated. Without
-    /// saturation a slot is one cluster.
-    static func cluster(units: [Unit], unit: [[Float]], slotCount: Int, settings: Settings) -> (labels: [Int], saturated: Bool) {
+    /// A cluster label per unit (`unit` holds the unit rows of `unitRows`), before the cross-slot merge, and whether the
+    /// head was saturated. Without saturation a slot is one cluster. Checks for cancellation once per slot.
+    static func cluster(units: [Unit], unit: [[Float]], slotCount: Int, settings: Settings) throws -> (labels: [Int], saturated: Bool) {
         var bySlot: [Int: [Int]] = [:]
         for (i, u) in units.enumerated() { bySlot[u.slot, default: []].append(i) }
         let total = units.reduce(0.0) { $0 + $1.seconds }
@@ -235,27 +293,29 @@ public enum SlotRecluster {
         var labels = [Int](repeating: 0, count: units.count)
         var next = 0
         for slot in bySlot.keys.sorted() {
+            try Task.checkCancellation() // checkpoint: slot
             let members = bySlot[slot]!
             var best = [Int](repeating: 0, count: members.count)
             var bestK = 1
             if saturated {
-                (best, bestK) = split(members.map { unit[$0] }, seconds: members.map { units[$0].seconds }, settings: settings)
+                (best, bestK) = try split(members.map { unit[$0] }, seconds: members.map { units[$0].seconds }, settings: settings)
             }
             for (m, l) in zip(members, best) { labels[m] = next + l }
             next += bestK
         }
-        return (merge(labels, unit: unit, units: units, cosine: settings.mergeCosine), saturated)
+        return (labels, saturated)
     }
 
     /// Merges the two clusters whose duration-weighted centroids have the highest cosine while it is `cosine` or more,
     /// re-computing the merged centroid each time. Every cluster carries the set of source slots it was built from;
     /// a pair whose sets intersect is never eligible, so a split cannot be undone through a third cluster. The labels
-    /// come back dense, by first appearance.
-    static func merge(_ labels: [Int], unit: [[Float]], units: [Unit], cosine: Float) -> [Int] {
+    /// come back dense, by first appearance. Checks for cancellation before every round.
+    static func merge(_ labels: [Int], unit: [[Float]], units: [Unit], cosine: Float) throws -> [Int] {
         var labels = labels
         var sourceSlots: [Int: Set<Int>] = [:]
         for (i, label) in labels.enumerated() { sourceSlots[label, default: []].insert(units[i].slot) }
         while true {
+            try Task.checkCancellation() // checkpoint: merge round
             let ids = Set(labels).sorted()
             guard ids.count > 1 else { break }
             let centres = ids.map { id -> [Float]? in
@@ -289,13 +349,15 @@ public enum SlotRecluster {
     }
 
     /// The largest k (2...maxClusters) whose spherical k-means clusters are all distinct and big enough; 1 when k = 2 is
-    /// not. k grows while the split holds and stops at the first k that breaks a rule, like eDIAR's e-means.
-    static func split(_ x: [[Float]], seconds: [Double], settings: Settings) -> (labels: [Int], k: Int) {
+    /// not. k grows while the split holds and stops at the first k that breaks a rule, like eDIAR's e-means. Checks for
+    /// cancellation before every k.
+    static func split(_ x: [[Float]], seconds: [Double], settings: Settings) throws -> (labels: [Int], k: Int) {
         var best = [Int](repeating: 0, count: x.count)
         var bestK = 1
         let total = seconds.reduce(0, +)
         var k = 2
         while k <= min(settings.maxClusters, x.count) {
+            try Task.checkCancellation() // checkpoint: split k
             let (labels, centres) = sphericalKMeans(x, k: k)
             var secs = [Double](repeating: 0, count: k)
             for (l, s) in zip(labels, seconds) { secs[l] += s }
@@ -333,7 +395,8 @@ public enum SlotRecluster {
     }
 
     /// Segments of the timeline with their speakers. A span is cut where its pieces change label; a span with no embedded
-    /// piece takes the nearest embedded unit of its slot; a slot with no embedded unit stays one speaker.
+    /// piece takes the nearest embedded unit of its slot; a slot with no embedded unit stays one speaker. Checks for
+    /// cancellation before every span.
     static func assemble(spans: [Span], units: [Unit], unit: [[Float]], labels: [Int]) throws -> [Segment] {
         var members: [Int: [Int]] = [:]
         for (i, l) in labels.enumerated() { members[l, default: []].append(i) }
@@ -348,6 +411,7 @@ public enum SlotRecluster {
         var spare: [Int: Int] = [:]   // slot -> label for a slot with no embedded unit
         let spareBase = (labels.max() ?? -1) + 1
         for span in spans {
+            try Task.checkCancellation() // checkpoint: span
             let inside = units.indices.filter { units[$0].slot == span.slot && units[$0].start >= span.start - 1e-9 && units[$0].end <= span.end + 1e-9 }
             if inside.isEmpty {
                 let probe = Unit(slot: span.slot, start: span.start, end: span.end)
