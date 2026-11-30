@@ -19,9 +19,10 @@
 //    (eDIAR: 2 s) and `minClusterShare` (eDIAR: 3 %) of the slot's speech.
 // After the split, the pair of clusters with the highest duration-weighted centroid cosine is merged while that cosine is
 // `mergeCosine` or more, but every cluster carries the set of source slots it was built from and two clusters whose sets
-// intersect are never merged. That matches eDIAR's same-slot cannot-link: a person the head gave two different slots still
-// comes back together, while an accepted split of one slot cannot be undone through a third voice. eDIAR also refuses two
-// groups overlapping in time for more than 12 % of the less active one; that co-activity exclusion is not applied here.
+// intersect are never merged. That same-slot cannot-link is the cross-slot merge rule of eDIAR's offline variant;
+// streaming eDIAR disables the cross-slot merge. A person the head gave two different slots still comes back together,
+// while an accepted split of one slot cannot be undone through a third voice. In that offline merge eDIAR also refuses
+// two groups overlapping in time for more than 12 % of the less active one; that co-activity exclusion is not applied here.
 // This runs on EVERY meeting, saturated or not, so an unsaturated meeting keeps its slots as voices only where the embeddings
 // say they are different people; it can merge, never split.
 // Other differences from eDIAR: it runs once over the whole finished meeting instead of in a 90 s streaming window (whose

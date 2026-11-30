@@ -80,8 +80,8 @@ own labels in that case. Every threshold is a field of `SlotRecluster.Settings`.
 
 The split follows the rules of [eDIAR](https://github.com/KyuDan1/eDIAR) (arXiv 2611.18529): split a slot only
 when the diarizer is saturated, by spherical k-means, into clusters that stay apart and each hold enough speech.
-It runs once over the finished meeting rather than in eDIAR's 90 s streaming window, and then merges any two
-voices of the meeting whose centroids match.
+It runs once over the finished meeting rather than in eDIAR's 90 s streaming window, and then merges only pairs of
+voices whose source-slot sets are disjoint and whose centroids reach the cosine threshold.
 The rules, the defaults and the reasoning behind each: [docs/ALGORITHM.md](docs/ALGORITHM.md).
 
 ## Contributing

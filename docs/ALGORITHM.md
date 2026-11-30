@@ -54,10 +54,11 @@ SlotRecluster runs once over the finished meeting, which changes three things:
   window. On a 14-speaker meeting where one slot holds five people, DER is 25.5 as the diarizer answers, 16.1
   with at most 4 clusters per slot and 10.0 with at most 8. On the other saturated recordings 4 and 8 give the
   same answer.
-- **The merge.** eDIAR also merges clusters across slots: above a cosine of 0.62, never two groups that share a
-  slot, and never two that overlap in time for more than 12 % of the less active one. SlotRecluster matches the
-  same-slot exclusion by carrying each cluster's set of source slots through the merge; it does not apply the
-  co-activity exclusion. The centroids are weighted by speech duration and recomputed after each join. On 27 labelled
+- **The merge.** eDIAR's offline variant also merges clusters across slots: above a cosine of 0.62, never two groups
+  that share a slot, and never two that overlap in time for more than 12 % of the less active one. That cross-slot
+  merge is disabled in streaming eDIAR. SlotRecluster matches the same-slot exclusion by carrying each cluster's set
+  of source slots through the merge; it does not apply the co-activity exclusion. The centroids are weighted by speech
+  duration and recomputed after each join. On 27 labelled
   recordings, centroids of different speakers on different slots reach a cosine of 0.585 at most (188 pairs of slots
   with 20 s or more each), while the same speaker on two slots sits at 0.75 and 0.96. 0.7 lies in that gap.
 
