@@ -17,8 +17,10 @@
 //  - a saturated head's slot is split by spherical k-means into k = 2, 3, ... clusters, as many as satisfy: pairwise cosine
 //    between the clusters' centroids below `maxCosine` (eDIAR: 0.6), and every cluster holding at least `minClusterSeconds`
 //    (eDIAR: 2 s) and `minClusterShare` (eDIAR: 3 %) of the slot's speech.
-// Not in eDIAR: after the split, clusters whose centroids have a cosine of `mergeCosine` or more are one voice, whatever their
-// slots. A person the head gave two slots (a false split of one speaker, which eDIAR leaves) comes back together. This runs on
+// After the split, the pair of clusters with the highest duration-weighted centroid cosine is merged while that cosine is
+// `mergeCosine` or more, whatever their slots, so a person the head gave two slots comes back together. eDIAR merges across
+// slots too (at 0.62, never two clusters of one slot and never two that speak at the same time); here every pair is
+// eligible, which is safe because a split's clusters are already below `maxCosine`. This runs on
 // EVERY meeting, saturated or not, so an unsaturated meeting keeps its slots as voices only where the embeddings say they are
 // different people; it can merge, never split.
 // Other differences from eDIAR: it runs once over the whole finished meeting instead of in a 90 s streaming window (whose
@@ -42,10 +44,10 @@ public enum SlotRecluster {
         public var minClusterShare: Double
         /// The most clusters one slot is split into (eDIAR: 4, for its 90 s window).
         public var maxClusters: Int
-        /// Clusters whose duration-weighted centroids have a cosine of at least this are merged into one voice (not eDIAR).
+        /// Clusters whose duration-weighted centroids have a cosine of at least this are merged into one voice (eDIAR: 0.62, with exclusions).
         /// Measured on 27 labelled recordings (16 AMI test meetings and 11 public recordings in English and Russian): centroids of different
         /// speakers on different slots reach 0.585 (188 pairs of slots of 20 s or more), the same speaker on two slots is at
-        /// 0.75 and 0.96; 0.7 sits in the gap and the results do not move between 0.6 and 0.8.
+        /// 0.75 and 0.96; 0.7 sits in the gap.
         public var mergeCosine: Float
         /// A segment shorter than this has no embedding of its own.
         public var minUnitSeconds: Double

@@ -8,21 +8,25 @@ segment assigned to a voice, plus each voice's centroid embedding.
 
 1. **Units.** Every span of at least `minUnitSeconds` is cut into equal pieces of at most `maxUnitSeconds`.
    Each piece is embedded once, in batches of 256 ranges per call to the `Embed` closure.
-2. **Saturation gate.** A slot is *in use* when its embedded speech is at least `minClusterSeconds` and at
-   least `minClusterShare` of the meeting's speech. The diarizer is *saturated* when every one of its
-   `slotCount` slots is in use. Only a saturated diarizer has its slots split; a meeting with a free slot keeps
+2. **Saturation gate.** A slot is *in use* when its embedded speech (the total length of its pieces from step 1)
+   is at least `minClusterSeconds` and at least `minClusterShare` of the meeting's embedded speech. The
+   diarizer is *saturated* when at least `slotCount` slots are in use, which for a fixed-capacity diarizer
+   means all of them. Only a saturated diarizer has its slots split; a meeting with a free slot keeps
    the diarizer's own division.
 3. **Split.** On a saturated diarizer each slot is clustered by spherical k-means for k = 2, 3, … up to
-   `maxClusters`. k grows while every pair of cluster centroids has a cosine below `maxCosine` and every cluster
-   holds at least `minClusterSeconds` and `minClusterShare` of the slot's speech; the first k that breaks a rule
+   `maxClusters` or the slot's number of pieces, whichever is smaller. k grows while every pair of cluster
+   centroids has a cosine below `maxCosine` and every cluster holds at least `minClusterSeconds` and
+   `minClusterShare` of the slot's embedded speech; the first k that breaks a rule
    stops the search, and the last k that held is kept (1 when k = 2 already fails), as in eDIAR's e-means.
-4. **Merge.** Across all slots, two clusters whose duration-weighted centroids reach a cosine of `mergeCosine`
-   are one voice. The merge repeats, recomputing the merged centroid each time, until no pair qualifies. This
+4. **Merge.** Over all clusters of the meeting, from any slot, the pair whose duration-weighted centroids have
+   the highest cosine is merged while that cosine is at least `mergeCosine`; the merged centroid is recomputed
+   each time, until no pair qualifies. This
    runs on every meeting, saturated or not: it can join a person the diarizer gave two slots, and it never
    splits anything.
 5. **Short segments.** A span too short to embed takes the voice of the nearest embedded piece of its own slot.
    A slot with nothing long enough to embed stays one voice with an empty embedding.
-6. **Labels.** Voices are numbered 0, 1, 2, … by first appearance.
+6. **Labels.** Voices are numbered 0, 1, 2, … in the order the spans are given, so time-sorted spans give
+   numbering by first appearance.
 
 ## Defaults
 
@@ -32,7 +36,7 @@ segment assigned to a voice, plus each voice's centroid embedding.
 | `minClusterSeconds` | 2 s | eDIAR |
 | `minClusterShare` | 3 % | eDIAR |
 | `maxClusters` | 8 | this package (eDIAR: 4) |
-| `mergeCosine` | 0.7 | this package |
+| `mergeCosine` | 0.7 | this package (eDIAR: 0.62, with exclusions) |
 | `minUnitSeconds` | 1.5 s | this package |
 | `maxUnitSeconds` | 10 s | this package |
 
@@ -49,10 +53,12 @@ SlotRecluster runs once over the finished meeting, which changes three things:
   window. On a 14-speaker meeting where one slot holds five people, DER is 25.5 as the diarizer answers, 16.1
   with at most 4 clusters per slot and 10.0 with at most 8. On the other saturated recordings 4 and 8 give the
   same answer.
-- **A cross-slot merge.** A streaming window keeps slot-anchored identities; a whole-meeting pass can instead
-  compare every voice with every other. On 27 labelled recordings, centroids of different speakers on different
+- **The merge.** eDIAR also merges clusters across slots, but excludes pairs from the same slot and pairs that
+  speak at the same time. Here every pair of the meeting's clusters is eligible and the centroids are weighted
+  by speech duration; a split stays apart because its clusters are already below `maxCosine`, well under
+  `mergeCosine`. On 27 labelled recordings, centroids of different speakers on different
   slots reach a cosine of 0.585 at most (188 pairs of slots with 20 s or more each), while the same speaker on
-  two slots sits at 0.75 and 0.96. 0.7 lies in that gap, and the results do not move anywhere between 0.6 and 0.8.
+  two slots sits at 0.75 and 0.96. 0.7 lies in that gap.
 
 ## Why the gate matters
 
@@ -68,14 +74,17 @@ embeddings always produce the same segments. Only the embedder can introduce var
 
 ## Cost
 
-Clustering is O(n · k · iterations) over the embedded pieces, a few thousand for a two-hour meeting. The
-embedding pass dominates: with a Core ML WeSpeaker ResNet34 model on an Apple Silicon Mac, a 100-minute
-recording (930 pieces) took 3.3 s.
+One k-means fit is O(n · k · iterations) over a slot's pieces; the split repeats it for each candidate k, the
+merge rescans cluster pairs after each join, and assembly matches every span against its slot's pieces. A
+two-hour meeting has a few thousand pieces. Measured workload: a 100-minute recording (930 pieces) on an Apple
+Silicon Mac, where the embedding pass with a Core ML WeSpeaker ResNet34 model took 3.3 s and dominated the run.
 
 ## Errors
 
-- `SplitError.embeddingCount` — the embedder returned a different number of vectors than ranges asked.
-- `SplitError.badEmbedding` — a vector with a NaN or infinite value, or of a different length than the first.
+- `SplitError.embeddingCount` — a call to the embedder returned a different number of vectors than ranges asked.
+- `SplitError.badEmbedding` — an empty vector, a vector with a NaN or infinite value, or one of a different
+  length than the first.
+- Any error the embedder throws is passed on unchanged.
 
 Clustering a broken embedding would give a confident wrong answer, so `run` refuses it. The intended fallback is
 the diarizer's own labels.

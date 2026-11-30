@@ -26,7 +26,7 @@
 | Russian two-speaker recording | 2 | 3 → 2 | 12.09 → 10.90 |
 
 The first four have more people than the diarizer has slots. The last two are false splits: the diarizer gave
-one person two slots, and the cross-slot merge joins them.
+one person two slots, and the merge joins them.
 
 ## Recordings that do not change
 

@@ -3,18 +3,19 @@
 [![ci](https://github.com/anatolykoptev/swift-slot-recluster/actions/workflows/ci.yml/badge.svg)](https://github.com/anatolykoptev/swift-slot-recluster/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Recover every speaker of a meeting from an end-to-end diarizer that has run out of output slots.
+Recover the speakers an end-to-end diarizer packed into shared output slots.
 
 End-to-end diarizers such as NVIDIA's Nemotron 3 Diarization (a streaming Sortformer) answer with a fixed
 number of speaker slots: 8 for Nemotron. On a meeting with 12 or 14 people, several people share a slot and
 come out as one speaker. SlotRecluster takes the diarizer's timeline and your speaker-embedding model, splits
-each shared slot into the voices it holds, and joins a person the diarizer gave two slots back into one voice.
+a shared slot into the distinct voices its embeddings separate, and joins a person the diarizer gave two slots
+back into one voice.
 
 - **Swift, Foundation and Accelerate only.** No model, file or network access inside the package. The embedder
   is a closure you pass in, so any speaker-embedding model works: WeSpeaker, pyannote, ECAPA-TDNN or your own.
 - **Deterministic.** The same timeline and embeddings always give the same answer.
-- **Fast.** About 3 s of embedding for a 100-minute meeting on an Apple Silicon Mac; the clustering itself is
-  negligible.
+- **Fast.** On a 100-minute meeting on an Apple Silicon Mac the embedding pass took 3.3 s with a Core ML
+  WeSpeaker model, and the clustering a small fraction of that.
 - **Safe on meetings that already fit.** A meeting with free slots is never split.
 
 ## Results
@@ -69,15 +70,18 @@ for segment in outcome.segments {
 }
 ```
 
-Each segment also carries its voice's centroid `embedding`, ready for matching against known voiceprints.
-`run` throws `SplitError.badEmbedding` when the embedder returns a NaN, an infinity or vectors of different
-lengths; keep the diarizer's own labels in that case. Every threshold is a field of `SlotRecluster.Settings`.
+Each segment also carries its voice's centroid `embedding`, ready for matching against known voiceprints (empty
+for a voice with no segment long enough to embed). Pass the spans sorted by time to get voices numbered in
+order of first appearance. `run` throws `SplitError.badEmbedding` when the embedder returns an empty vector, a
+NaN, an infinity or vectors of different lengths, and passes on the embedder's own errors; keep the diarizer's
+own labels in that case. Every threshold is a field of `SlotRecluster.Settings`.
 
 ## How it works
 
 The split follows the rules of [eDIAR](https://github.com/KyuDan1/eDIAR) (arXiv 2611.18529): split a slot only
 when the diarizer is saturated, by spherical k-means, into clusters that stay apart and each hold enough speech.
-It runs once over the finished meeting rather than in eDIAR's 90 s streaming window, and adds a cross-slot merge.
+It runs once over the finished meeting rather than in eDIAR's 90 s streaming window, and then merges any two
+voices of the meeting whose centroids match.
 The rules, the defaults and the reasoning behind each: [docs/ALGORITHM.md](docs/ALGORITHM.md).
 
 ## Contributing
