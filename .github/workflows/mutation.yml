@@ -1,0 +1,85 @@
+name: mutation
+
+# Full mutation testing with Muter over Sources/SlotRecluster, weekly and on demand. The score and the surviving
+# mutants go into the job summary; the job fails below the floor. The curated per-guard mutants run on every pull
+# request in ci.yml (scripts/mutants.sh); this job looks for what that list does not name.
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MUTER_VERSION: '17'
+  # sha256 of muter-17-macos-universal.tar.gz from the release; change both together.
+  MUTER_SHA256: 77d8fd147fadb25d838e8673cfc78747bf6f17c1b73727197b77c20e3ab54210
+  # Whole percent, the final local score (53 of 58). Two of the five non-kills are equivalent mutants and three are
+  # non-terminating ones that Muter scores as timeouts. Raise it when the score rises; never lower it to pass.
+  MUTATION_FLOOR: '91'
+
+jobs:
+  muter:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Muter (pinned release binary)
+        run: |
+          set -euo pipefail
+          archive="muter-${MUTER_VERSION}-macos-universal.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/muter-mutation-testing/muter/releases/download/${MUTER_VERSION}/${archive}"
+          echo "${MUTER_SHA256}  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/muter"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/muter"
+          echo "$RUNNER_TEMP/muter" >> "$GITHUB_PATH"
+      - name: Run Muter
+        run: muter run --skip-update-check --format json --output "$RUNNER_TEMP/muter-report.json"
+      - name: Score, survivors and floor
+        run: |
+          python3 - "$RUNNER_TEMP/muter-report.json" <<'PY'
+          import collections, json, os, sys
+          report = json.load(open(sys.argv[1]))
+          floor = int(os.environ["MUTATION_FLOOR"])
+          score = report["globalMutationScore"]
+          outcomes = collections.Counter(
+              m["testSuiteOutcome"] for f in report["fileReports"] for m in f["appliedOperators"])
+          total = sum(outcomes.values())
+          # Muter 17 (muterCore/TestReporting/mutationScoring.swift): score = (failed + runtimeError) / (total - buildError),
+          # truncated to a whole percent. A mutant that does not build leaves the denominator, a timeout stays in it as
+          # not killed, and a crash (runtimeError) counts as killed. scripts/mutants.sh is stricter: only a completed
+          # run with failed tests kills there.
+          killed = outcomes["failed"] + outcomes["runtimeError"]
+          scored = total - outcomes["buildError"]
+          lines = ["## Mutation score: %d%%" % score, "",
+                   "Muter %s score = (failed + runtimeError) / (total - buildError) = %d / %d, floor %d%%, code coverage %d%%." % (
+                       os.environ["MUTER_VERSION"], killed, scored, floor, report["projectCodeCoverage"]), "",
+                   "| Outcome | Mutants |", "|---|---|"]
+          for name in ("failed", "runtimeError", "passed", "timeout", "noCoverage", "buildError"):
+              lines.append("| %s | %d |" % (name, outcomes[name]))
+          lines += ["", "`failed` is a test assertion failure; `runtimeError` is a crash of the test run, counted as killed;",
+                    "`buildError` mutants do not compile and are left out of the score, so a growing `buildError` count can",
+                    "raise the score without any test getting better; `timeout` is not killed.", ""]
+          survivors = []
+          for f in report["fileReports"]:
+              path = os.path.join("Sources", "SlotRecluster", f["fileName"])
+              source = open(path).read().split("\n") if os.path.exists(path) else []
+              for m in f["appliedOperators"]:
+                  if m["testSuiteOutcome"] in ("passed", "timeout", "noCoverage"):
+                      pos = m["mutationPoint"]["position"]
+                      text = source[pos["line"] - 1].strip() if 0 < pos["line"] <= len(source) else ""
+                      snap = m["mutationSnapshot"]
+                      survivors.append((f["fileName"], pos["line"], pos["column"], m["mutationPoint"]["mutationOperatorId"],
+                                        snap["description"], m["testSuiteOutcome"], text))
+          lines += ["### Survivors, timeouts and uncovered (%d)" % len(survivors), ""]
+          lines += ["- `%s:%d:%d` %s, %s (%s): `%s`" % s for s in survivors] or ["None."]
+          summary = "\n".join(lines) + "\n"
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(summary)
+          print(summary)
+          if score < floor:
+              sys.exit("mutation score %d%% is below the floor of %d%%" % (score, floor))
+          PY

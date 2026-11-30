@@ -14,6 +14,8 @@ Rules that are easy to break:
 - A default in `Settings` that comes from eDIAR says so in its doc comment; one that does not says what it was
   measured on. Keep docs/ALGORITHM.md's defaults table in step with `Settings.init`.
 - Every rule has a test that fails when the rule is removed.
+- Every guard has a named mutant in `scripts/mutants.sh`; a new guard adds its mutant, and CI (`mutants` job) fails
+  if the tests do not kill it. If a refactor moves a mutant's anchor text, update the mutant, never delete it.
 - This repository is public: no hostnames, local paths, account names or personal data in any tracked file.
 - Commits use Conventional Commits; release-please builds the changelog and the tag. The git tag is the release
   (Swift Package Manager resolves tags), so there is no publish step.

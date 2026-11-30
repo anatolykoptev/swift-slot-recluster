@@ -1,0 +1,5 @@
+arguments:
+- test
+executable: /usr/bin/swift
+exclude:
+- Tests
