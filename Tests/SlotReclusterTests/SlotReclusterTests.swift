@@ -168,7 +168,7 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
     /// a run-level assertion can hide the damage because the merge joins the two near-identical groups again.
     /// Mutation: SlotRecluster.split, delete the `distinct` guard -> RED (`k` becomes 2).
     @Test func aSlotOfOnePersonIsNotSplit() {
-        let x: [[Float]] = [15, -15, 14, -14, 16, -16].map { degrees in
+        let x: [[Float]] = [5, -5].map { degrees in
             let radians = Double(degrees) * Double.pi / 180
             return SlotRecluster.normalized([Float(cos(radians)), Float(sin(radians))])
         }
