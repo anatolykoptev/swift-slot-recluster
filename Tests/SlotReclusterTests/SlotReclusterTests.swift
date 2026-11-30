@@ -255,3 +255,32 @@ private func report(_ m: Meeting, _ out: SlotRecluster.Outcome) -> (speakers: In
         }
     }
 }
+
+/// docs/ALGORITHM.md publishes the defaults; this keeps that table in step with `Settings.init`, the one source.
+@Test func theDefaultsTableMatchesSettings() throws {
+    let doc = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("docs/ALGORITHM.md")
+    let text = try String(contentsOf: doc, encoding: .utf8)
+    var table: [String: Double] = [:]
+    for line in text.split(separator: "\n") where line.hasPrefix("| `") {
+        let cells = line.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard cells.count >= 2 else { continue }
+        let name = cells[0].trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+        var value = cells[1]
+        var scale = 1.0
+        if value.hasSuffix("%") { value = String(value.dropLast()).trimmingCharacters(in: .whitespaces); scale = 0.01 }
+        if value.hasSuffix(" s") { value = String(value.dropLast(2)) }
+        table[name] = try #require(Double(value)) * scale
+    }
+    let s = SlotRecluster.Settings()
+    let expected: [String: Double] = [
+        "maxCosine": Double(s.maxCosine), "minClusterSeconds": s.minClusterSeconds, "minClusterShare": s.minClusterShare,
+        "maxClusters": Double(s.maxClusters), "mergeCosine": Double(s.mergeCosine), "minUnitSeconds": s.minUnitSeconds,
+        "maxUnitSeconds": s.maxUnitSeconds,
+    ]
+    #expect(Set(table.keys) == Set(expected.keys))
+    for (name, value) in expected {
+        let got = try #require(table[name])
+        #expect(abs(got - value) < 1e-6, "\(name): docs say \(got), Settings says \(value)")
+    }
+}

@@ -1,0 +1,27 @@
+name: release-please
+
+# Opens a release PR from Conventional Commits on every push to main; merging it cuts the vX.Y.Z tag and the
+# GitHub Release. The tag is the release: Swift Package Manager resolves it, so there is no publish job.
+# Auth: the default GITHUB_TOKEN, which needs "Allow GitHub Actions to create and approve pull requests".
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  release-please:
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
