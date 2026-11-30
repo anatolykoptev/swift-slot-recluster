@@ -19,8 +19,8 @@
 //    (eDIAR: 2 s) and `minClusterShare` (eDIAR: 3 %) of the slot's speech.
 // After the split, the pair of clusters with the highest duration-weighted centroid cosine is merged while that cosine is
 // `mergeCosine` or more, whatever their slots, so a person the head gave two slots comes back together. eDIAR merges across
-// slots too (at 0.62, never two clusters of one slot and never two that speak at the same time); here every pair is
-// eligible, which is safe because a split's clusters are already below `maxCosine`. This runs on
+// slots too (above 0.62, never two groups sharing a slot, never two overlapping in time for more than 12 % of the less active
+// one); here every pair is eligible, so a merge can also rejoin clusters split from one slot. This runs on
 // EVERY meeting, saturated or not, so an unsaturated meeting keeps its slots as voices only where the embeddings say they are
 // different people; it can merge, never split.
 // Other differences from eDIAR: it runs once over the whole finished meeting instead of in a 90 s streaming window (whose

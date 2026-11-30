@@ -3,12 +3,12 @@
 [![ci](https://github.com/anatolykoptev/swift-slot-recluster/actions/workflows/ci.yml/badge.svg)](https://github.com/anatolykoptev/swift-slot-recluster/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Recover the speakers an end-to-end diarizer packed into shared output slots.
+Split the shared output slots of an end-to-end diarizer back into separate speakers.
 
 End-to-end diarizers such as NVIDIA's Nemotron 3 Diarization (a streaming Sortformer) answer with a fixed
 number of speaker slots: 8 for Nemotron. On a meeting with 12 or 14 people, several people share a slot and
 come out as one speaker. SlotRecluster takes the diarizer's timeline and your speaker-embedding model, splits
-a shared slot into the distinct voices its embeddings separate, and joins a person the diarizer gave two slots
+a shared slot into the voices its embeddings separate, wherever each holds enough speech, and joins a person the diarizer gave two slots
 back into one voice.
 
 - **Swift, Foundation and Accelerate only.** No model, file or network access inside the package. The embedder
@@ -70,8 +70,8 @@ for segment in outcome.segments {
 }
 ```
 
-Each segment also carries its voice's centroid `embedding`, ready for matching against known voiceprints (empty
-for a voice with no segment long enough to embed). Pass the spans sorted by time to get voices numbered in
+Each segment also carries its voice's centroid `embedding` (empty for a voice with no segment long enough to
+embed). Pass the spans sorted by time to get voices numbered in
 order of first appearance. `run` throws `SplitError.badEmbedding` when the embedder returns an empty vector, a
 NaN, an infinity or vectors of different lengths, and passes on the embedder's own errors; keep the diarizer's
 own labels in that case. Every threshold is a field of `SlotRecluster.Settings`.

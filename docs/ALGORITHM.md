@@ -47,16 +47,16 @@ SlotRecluster runs once over the finished meeting, which changes three things:
 
 - **The saturation gate needs a share.** eDIAR counts a slot as in use at 2 s of activity in its 90 s window
   (2.2 %). Over a whole meeting 2 s says nothing: one stray slot of a few seconds would switch splitting on for
-  a two-hour meeting. A slot therefore needs both 2 s and 3 % of the meeting's speech, the same bar a cluster
+  a two-hour meeting. A slot therefore needs both 2 s and 3 % of the meeting's embedded speech, the same bar a cluster
   must clear.
 - **Up to 8 clusters per slot instead of 4.** Over a whole meeting one slot can hold more people than in a 90 s
   window. On a 14-speaker meeting where one slot holds five people, DER is 25.5 as the diarizer answers, 16.1
   with at most 4 clusters per slot and 10.0 with at most 8. On the other saturated recordings 4 and 8 give the
   same answer.
-- **The merge.** eDIAR also merges clusters across slots, but excludes pairs from the same slot and pairs that
-  speak at the same time. Here every pair of the meeting's clusters is eligible and the centroids are weighted
-  by speech duration; a split stays apart because its clusters are already below `maxCosine`, well under
-  `mergeCosine`. On 27 labelled recordings, centroids of different speakers on different
+- **The merge.** eDIAR also merges clusters across slots: above a cosine of 0.62, never two groups that share a
+  slot, and never two that overlap in time for more than 12 % of the less active one. Here every pair of the
+  meeting's clusters is eligible and the centroids are weighted by speech duration and recomputed after each
+  join, so a merge can in principle also rejoin two clusters split from one slot. On 27 labelled recordings, centroids of different speakers on different
   slots reach a cosine of 0.585 at most (188 pairs of slots with 20 s or more each), while the same speaker on
   two slots sits at 0.75 and 0.96. 0.7 lies in that gap.
 
@@ -75,7 +75,7 @@ embeddings always produce the same segments. Only the embedder can introduce var
 ## Cost
 
 One k-means fit is O(n · k · iterations) over a slot's pieces; the split repeats it for each candidate k, the
-merge rescans cluster pairs after each join, and assembly matches every span against its slot's pieces. A
+merge rescans cluster pairs after each join, and assembly scans all pieces for each span. A
 two-hour meeting has a few thousand pieces. Measured workload: a 100-minute recording (930 pieces) on an Apple
 Silicon Mac, where the embedding pass with a Core ML WeSpeaker ResNet34 model took 3.3 s and dominated the run.
 
