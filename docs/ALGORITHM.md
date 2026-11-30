@@ -9,13 +9,14 @@ segment assigned to a voice, plus each voice's centroid embedding.
 0. **Checks.** `SlotRecluster.plan(spans:slotCount:settings:)` runs first: every check passes before the array of
    pieces is allocated and before the embedder is called, and `run` calls it. It refuses: a setting outside its domain (`maxCosine` and `mergeCosine` finite in -1...1,
    `minClusterShare` finite in 0...1, `minClusterSeconds` and `minUnitSeconds` finite and not negative,
-   `maxUnitSeconds` finite and positive, `maxClusters` at least 1); a `slotCount` below 1; a span with a NaN or
+   `maxUnitSeconds` finite and positive, `maxClusters` and `batchSize` at least 1); a `slotCount` below 1; a span with a NaN or
    infinite endpoint or that does not end after it starts; a slot outside `0..<slotCount`; two spans of one slot that
    overlap in time (nested spans included; touching is fine, and spans of different slots may overlap, that is two
    people talking at once); and a request for more than `SlotRecluster.maxPieces` pieces. Spans may be given
    in any order.
 1. **Units.** Every span of at least `minUnitSeconds` is cut into equal pieces of at most `maxUnitSeconds`.
-   Each piece is embedded once, in batches of 256 ranges per call to the `Embed` closure.
+   Each piece is embedded once, in batches of at most `batchSize` ranges per call to the `Embed` closure. The closure
+   is called serially: the next call starts after the previous one has returned.
 2. **Saturation gate.** A slot is *in use* when its embedded speech (the total length of its pieces from step 1)
    is at least `minClusterSeconds` and at least `minClusterShare` of the meeting's embedded speech. The
    diarizer is *saturated* when at least `slotCount` slots are in use, which for a fixed-capacity diarizer
@@ -53,6 +54,7 @@ Float precision.
 | `mergeCosine` | 0.7 | this package (eDIAR: 0.62, with exclusions) |
 | `minUnitSeconds` | 1.5 s | this package |
 | `maxUnitSeconds` | 10 s | this package |
+| `batchSize` | 256 | this package |
 
 ## Differences from eDIAR
 
@@ -94,6 +96,22 @@ merge rescans cluster pairs after each join, and assembly scans all pieces for e
 two-hour meeting has a few thousand pieces. Measured workload: a 100-minute recording (930 pieces) on an Apple
 Silicon Mac, where the embedding pass with a Core ML WeSpeaker ResNet34 model took 3.3 s and dominated the run.
 
+## Cancellation and progress
+
+`run` is cooperative with Swift concurrency. It checks `Task.checkCancellation()` before and after every call to the
+embedder, right after the progress report that starts each later stage (clustering, merging, assembling) and after the
+last one (`finished`, just before the result is returned), and at a checkpoint inside the stages: once per slot while
+clustering, before every k of a split, before every merge round and before every span while assembling. A cancelled run
+throws `CancellationError`, asks the embedder for no further batch and returns no `Outcome`, even when the embedder
+itself ignores cancellation. Cancellation is noticed at the next checkpoint, so a stage in progress finishes its current
+step first. An error the embedder throws propagates unchanged. The embedder is called serially from the task that called
+`run`, so a closure may keep unsynchronised state or hand its work to an actor. The embedder and progress closures
+are not `@Sendable`: that would stop a caller from capturing a non-Sendable model.
+
+The optional `progress` handler receives a `Progress` report (stage, completed, total) when the pieces are planned,
+after every embedded batch, as clustering, merging and assembling start, and when the result is complete (`finished`). Reports never go backwards: the stage
+never decreases, and while embedding `completed` strictly increases up to `total`.
+
 ## Errors
 
 - `SplitError.embeddingCount` — a call to the embedder returned a different number of vectors than ranges asked.
@@ -103,6 +121,7 @@ Silicon Mac, where the embedding pass with a Core ML WeSpeaker ResNet34 model to
   cancels (at or below 1e-6 of the total weight), so it has no direction to report.
 - `SplitError.invalidSlotCount`, `invalidSpan(index:)`, `slotOutOfRange(index:)`, `overlappingSpans(first:second:)`,
   `invalidSetting(_:)` (the field name), `tooManyPieces` — the checks of step 0, thrown before the embedder is called.
+- `CancellationError` — the task was cancelled; see above.
 - Any error the embedder throws is passed on unchanged.
 
 Clustering a broken embedding would give a confident wrong answer, so `run` refuses it. The intended fallback is

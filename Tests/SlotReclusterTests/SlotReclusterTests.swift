@@ -167,12 +167,12 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
     /// same direction (cosine well above 0.6), so the distinctness rule refuses the split. This tests `split` directly:
     /// a run-level assertion can hide the damage because the merge joins the two near-identical groups again.
     /// Mutation: SlotRecluster.split, delete the `distinct` guard -> RED (`k` becomes 2).
-    @Test func aSlotOfOnePersonIsNotSplit() {
+    @Test func aSlotOfOnePersonIsNotSplit() throws {
         let x: [[Float]] = [5, -5].map { degrees in
             let radians = Double(degrees) * Double.pi / 180
             return SlotRecluster.normalized([Float(cos(radians)), Float(sin(radians))])
         }
-        let (_, k) = SlotRecluster.split(x, seconds: [Double](repeating: 6, count: x.count), settings: SlotRecluster.Settings())
+        let (_, k) = try SlotRecluster.split(x, seconds: [Double](repeating: 6, count: x.count), settings: SlotRecluster.Settings())
         #expect(k == 1)
     }
 
@@ -328,14 +328,16 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
     /// The cap on clusters per slot is the caller's: three well-separated voices (0, 120 and 240 degrees) split into three
     /// with the default cap and into two when `maxClusters` is 2. Without the cap the split would keep going.
     /// Mutation: SlotRecluster.split, bound `min(settings.maxClusters, x.count)` -> `x.count` -> RED (k becomes 3 under a cap of 2).
-    @Test func theCallersClusterCapBoundsTheSplit() {
+    @Test func theCallersClusterCapBoundsTheSplit() throws {
         let x: [[Float]] = [0, 120, 240].flatMap { degrees -> [[Float]] in
             let radians = Double(degrees) * Double.pi / 180
             return (0..<3).map { _ in [Float(cos(radians)), Float(sin(radians))] }
         }
         let seconds = [Double](repeating: 6, count: x.count)
-        #expect(SlotRecluster.split(x, seconds: seconds, settings: SlotRecluster.Settings()).k == 3)
-        #expect(SlotRecluster.split(x, seconds: seconds, settings: SlotRecluster.Settings(maxClusters: 2)).k == 2)
+        let uncapped = try SlotRecluster.split(x, seconds: seconds, settings: SlotRecluster.Settings())
+        let capped = try SlotRecluster.split(x, seconds: seconds, settings: SlotRecluster.Settings(maxClusters: 2))
+        #expect(uncapped.k == 3)
+        #expect(capped.k == 2)
     }
 
     /// A long segment is cut into pieces and each piece is labelled on its own: one segment of 20 s whose first half is one
@@ -745,7 +747,7 @@ private func unreachedEmbedder(_ calls: Calls) -> SlotRecluster.Embed {
     let expected: [String: Double] = [
         "maxCosine": Double(s.maxCosine), "minClusterSeconds": s.minClusterSeconds, "minClusterShare": s.minClusterShare,
         "maxClusters": Double(s.maxClusters), "mergeCosine": Double(s.mergeCosine), "minUnitSeconds": s.minUnitSeconds,
-        "maxUnitSeconds": s.maxUnitSeconds,
+        "maxUnitSeconds": s.maxUnitSeconds, "batchSize": Double(s.batchSize),
     ]
     #expect(Set(table.keys) == Set(expected.keys))
     for (name, value) in expected {

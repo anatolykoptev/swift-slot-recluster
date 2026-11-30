@@ -49,8 +49,8 @@ mutant saturation-in-use-share "$SRC" \
   'return seconds >= settings.minClusterSeconds && seconds >= settings.minClusterShare * total' \
   'return seconds >= settings.minClusterSeconds'
 mutant merge-run "$SRC" \
-  'return (merge(labels, unit: unit, units: units, cosine: settings.mergeCosine), saturated)' \
-  'return (labels, saturated)'
+  'let labels = try merge(split, unit: unit, units: units, cosine: settings.mergeCosine)' \
+  'let labels = split'
 mutant merge-threshold "$SRC" \
   'guard let best, let pair, best >= cosine else { break }' \
   'guard let best, let pair, best >= cosine - 0.5 else { break }'
@@ -189,6 +189,58 @@ mutant assemble-degenerate-error "$SRC" \
   'throw SplitError.degenerateCentroid' \
   'centroids[l] = []; continue' \
   aCentroidThatCancelsOutIsAnErrorNotAZeroVector
+mutant plan-setting-batchSize "$SRC" \
+  '("batchSize", settings.batchSize >= 1)' \
+  '("batchSize", true)' \
+  aBatchSizeBelowOneIsRefused
+mutant defaults-table-batch-size "$SRC" \
+  'batchSize: Int = 256' \
+  'batchSize: Int = 128' \
+  theDefaultsTableMatchesSettings
+mutant batch-size-used "$SRC" \
+  'let batch = settings.batchSize' \
+  'let batch = 256' \
+  batchSizeSetsTheRangesPerEmbedderCall
+mutant cancel-before-embed "$SRC" \
+  'try Task.checkCancellation() // checkpoint: before embed' \
+  '_ = 0' \
+  aRunCancelledBetweenBatchesAsksForNoMore
+mutant cancel-after-embed "$SRC" \
+  'try Task.checkCancellation() // checkpoint: after embed' \
+  '_ = 0' \
+  aRunCancelledDuringTheLastBatchStartsNoLaterStage
+mutant cancel-cluster-slot "$SRC" \
+  'try Task.checkCancellation() // checkpoint: slot' \
+  '_ = 0' \
+  aClusterStepInACancelledTaskThrows
+mutant cancel-split-k "$SRC" \
+  'try Task.checkCancellation() // checkpoint: split k' \
+  '_ = 0' \
+  aSplitInACancelledTaskThrows
+mutant cancel-merge-round "$SRC" \
+  'try Task.checkCancellation() // checkpoint: merge round' \
+  '_ = 0' \
+  aMergeStepInACancelledTaskThrows
+mutant cancel-assemble-span "$SRC" \
+  'try Task.checkCancellation() // checkpoint: span' \
+  '_ = 0' \
+  anAssembleStepInACancelledTaskThrows
+mutant progress-embedded-cumulative "$SRC" \
+  'try report(.embedding, vectors.count)' \
+  'try report(.embedding, part.count)' \
+  progressReportsEachStageInOrderAndEmbeddedCountsUp
+mutant progress-planned "$SRC" \
+  'try report(.planned, units.count)' \
+  '_ = 0' \
+  progressReportsEachStageInOrderAndEmbeddedCountsUp
+mutant cancel-after-report "$SRC" \
+  'if stage >= .clustering { try Task.checkCancellation() } // checkpoint: after report' \
+  '_ = 0' \
+  aRunCancelledAtAStageStartStartsNoWork
+mutant cancel-before-return "$SRC" \
+  'if stage >= .clustering { try Task.checkCancellation() } // checkpoint: after report' \
+  'if stage >= .clustering && stage < .finished { try Task.checkCancellation() }' \
+  aRunCancelledJustBeforeItReturnsReturnsNoResult
 # ---------------------------------------------------------------------------------------------------------------------
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/slot-mutants.XXXXXX")"
