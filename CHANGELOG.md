@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/anatolykoptev/swift-slot-recluster/compare/v0.2.0...v0.3.0) (2026-11-30)
+
+
+### Added
+
+* cancellation, progress and Sendable types ([#23](https://github.com/anatolykoptev/swift-slot-recluster/issues/23)) ([3952fc1](https://github.com/anatolykoptev/swift-slot-recluster/commit/3952fc1948375e41f1f90f225e3b603e33c5e29b))
+
 ## [0.2.0](https://github.com/anatolykoptev/swift-slot-recluster/compare/v0.1.1...v0.2.0) (2026-11-30)
 
 
