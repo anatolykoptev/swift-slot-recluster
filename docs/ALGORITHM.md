@@ -6,13 +6,13 @@ segment assigned to a voice, plus each voice's centroid embedding.
 
 ## Steps
 
-0. **Checks.** `SlotRecluster.plan(spans:slotCount:settings:)` runs first, before anything is allocated or embedded,
-   and `run` calls it. It refuses: a setting outside its domain (`maxCosine` and `mergeCosine` finite in -1...1,
+0. **Checks.** `SlotRecluster.plan(spans:slotCount:settings:)` runs first: every check passes before the array of
+   pieces is allocated and before the embedder is called, and `run` calls it. It refuses: a setting outside its domain (`maxCosine` and `mergeCosine` finite in -1...1,
    `minClusterShare` finite in 0...1, `minClusterSeconds` and `minUnitSeconds` finite and not negative,
    `maxUnitSeconds` finite and positive, `maxClusters` at least 1); a `slotCount` below 1; a span with a NaN or
    infinite endpoint or that does not end after it starts; a slot outside `0..<slotCount`; two spans of one slot that
    overlap in time (nested spans included; touching is fine, and spans of different slots may overlap, that is two
-   people talking at once); and a request for more than `SlotRecluster.maxPieces` (100 000) pieces. Spans may be given
+   people talking at once); and a request for more than `SlotRecluster.maxPieces` pieces. Spans may be given
    in any order.
 1. **Units.** Every span of at least `minUnitSeconds` is cut into equal pieces of at most `maxUnitSeconds`.
    Each piece is embedded once, in batches of 256 ranges per call to the `Embed` closure.
@@ -39,7 +39,8 @@ segment assigned to a voice, plus each voice's centroid embedding.
 
 Embeddings are normalised once, in Double, right after the embedder answers; later steps use those unit rows (a Float
 squared norm overflows for large finite values and underflows for small ones). A voice's centroid is the
-duration-weighted mean of its unit rows, scaled to unit length, so every reported centroid is finite with length 1.
+duration-weighted mean of its unit rows, scaled to unit length, so every non-empty centroid is unit length within
+Float precision.
 
 ## Defaults
 
@@ -99,7 +100,7 @@ Silicon Mac, where the embedding pass with a Core ML WeSpeaker ResNet34 model to
 - `SplitError.badEmbedding` — an empty vector, a vector with a NaN or infinite value, one of a different
   length than the first, or one of all zeros (no direction; typically a crop the embedder could not embed).
 - `SplitError.degenerateCentroid` — the rows of one voice point in opposite directions and their weighted centroid
-  cancels (shorter than 1e-6 of the total weight), so it has no direction to report.
+  cancels (at or below 1e-6 of the total weight), so it has no direction to report.
 - `SplitError.invalidSlotCount`, `invalidSpan(index:)`, `slotOutOfRange(index:)`, `overlappingSpans(first:second:)`,
   `invalidSetting(_:)` (the field name), `tooManyPieces` — the checks of step 0, thrown before the embedder is called.
 - Any error the embedder throws is passed on unchanged.

@@ -79,10 +79,11 @@ check as a throwing function that returns the pieces to embed). It throws `Split
 setting outside its domain, `invalidSlotCount`, `invalidSpan` (NaN or infinite endpoint, or a span that does not end
 after it starts), `slotOutOfRange`, `overlappingSpans` (two spans of one slot overlap; spans of different slots may,
 and spans may come in any order) and `tooManyPieces` (more than `SlotRecluster.maxPieces`). It throws
+`SplitError.embeddingCount` when the embedder answers with another number of vectors than ranges asked and
 `SplitError.badEmbedding` when the embedder returns an empty vector, an all-zero vector, a NaN, an infinity or
 vectors of different lengths, and `degenerateCentroid` when the rows of one voice cancel out. It passes on the
-embedder's own errors. Keep the diarizer's own labels after any of these. Every centroid in a successful answer is
-finite with length 1.
+embedder's own errors. Keep the diarizer's own labels after any of these. Every non-empty centroid in a successful answer is
+unit length within Float precision.
 
 ## How it works
 

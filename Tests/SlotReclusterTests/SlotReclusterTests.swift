@@ -506,7 +506,7 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
         }
     }
 
-    /// An empty vector has a zero norm. Mutation: SlotRecluster.unitRows, `guard norm(v) > 0` -> `>= 0` -> RED (no error is thrown).
+    /// An empty vector has a zero norm. Mutation: SlotRecluster.unitRows, `squares > 0` -> `>= 0` -> RED (no error is thrown).
     @Test func emptyEmbeddingsAreRefusedEvenWhenEveryVectorIsEmpty() async {
         // Every vector has the length of the first (0), so only the emptiness check can see it.
         let spans: [SlotRecluster.Span] = [.init(slot: 0, start: 0, end: 10), .init(slot: 0, start: 20, end: 30)]
@@ -627,6 +627,20 @@ private func unreachedEmbedder(_ calls: Calls) -> SlotRecluster.Embed {
         await refuses(.tooManyPieces, spans: spans, settings: .init(maxUnitSeconds: 1e-320))
     }
 
+    /// With `minUnitSeconds` 0 and a huge maximum the quotient underflows to 0: the span still takes one piece, also
+    /// when the budget is spent.
+    /// Mutation: SlotRecluster.plan, `max(1, ...)` around the piece count -> dropped -> RED (the 100001st span is planned).
+    @Test func aSpanCountsAtLeastOnePieceAgainstTheBudget() async throws {
+        let settings = SlotRecluster.Settings(minUnitSeconds: 0, maxUnitSeconds: 1.7e308)
+        func span(_ i: Int) -> SlotRecluster.Span { .init(slot: 0, start: Double(i) * 1e-20, end: Double(i) * 1e-20 + 1e-21) }
+        let full = (0..<SlotRecluster.maxPieces).map(span)
+        #expect(try SlotRecluster.plan(spans: full, slotCount: 8, settings: settings).count == SlotRecluster.maxPieces)
+        // `plan`, not `run`: a mutant that plans the extra span must fail here rather than cluster 100001 pieces.
+        #expect(throws: SlotRecluster.SplitError.tooManyPieces) {
+            _ = try SlotRecluster.plan(spans: full + [span(SlotRecluster.maxPieces)], slotCount: 8, settings: settings)
+        }
+    }
+
     /// One row per field of `Settings`; the mutant for a field drops that field's row.
     /// Mutation: SlotRecluster.plan, each row of `fields` -> `true` -> RED (the field's bad value is accepted).
     @Test func settingsOutsideTheirDomainAreRefusedBeforeEmbedding() async {
@@ -661,13 +675,13 @@ private func unreachedEmbedder(_ calls: Calls) -> SlotRecluster.Embed {
     }
 
     /// A crop the embedder could not embed comes back as zeros: it has no direction and would tie in every assignment.
-    /// Mutation: SlotRecluster.unitRows, `guard norm(v) > 0` -> `>= 0` -> RED (the zero row is accepted).
+    /// Mutation: SlotRecluster.unitRows, `squares > 0` -> `>= 0` -> RED (the zero row is accepted).
     @Test func aZeroRowIsRefused() async {
         await #expect(throws: SlotRecluster.SplitError.badEmbedding(index: 1)) { _ = try await run([[1, 0, 0], [0, 0, 0], [0, 1, 0]]) }
         await #expect(throws: SlotRecluster.SplitError.badEmbedding(index: 0)) { _ = try await run([[0, 0], [0, 0]]) }
     }
 
-    /// Mutation: SlotRecluster.norm, `squares += Double(x) * Double(x)` -> `Double(x * x)` -> RED (Float squares overflow to zero rows and
+    /// Mutation: SlotRecluster.squaredNorm, `squares += Double(x) * Double(x)` -> `Double(x * x)` -> RED (Float squares overflow to zero rows and
     /// underflow to a zero norm).
     @Test func extremeFiniteMagnitudesKeepTheirDirection() async throws {
         let spans: [SlotRecluster.Span] = [.init(slot: 0, start: 0, end: 10), .init(slot: 1, start: 20, end: 30)]
@@ -688,6 +702,18 @@ private func unreachedEmbedder(_ calls: Calls) -> SlotRecluster.Embed {
     @Test func aCentroidThatCancelsOutIsAnErrorNotAZeroVector() async {
         await #expect(throws: SlotRecluster.SplitError.degenerateCentroid) { _ = try await run([[1, 0], [-1, 0]]) }
         await #expect(throws: SlotRecluster.SplitError.degenerateCentroid) { _ = try await run([[1, 0], [-1, 1e-8]]) }
+    }
+
+    /// A cancelled cluster has no direction, so it joins nothing: with `mergeCosine` 0 a zero stand-in would score 0 against
+    /// the other slot's voice, merge into it and hide the cancellation.
+    /// Mutation: SlotRecluster.merge, `guard let ca = centres[a], let cb = centres[b] else { continue }` -> zero stand-ins -> RED (no error).
+    @Test func aCancelledClusterIsNeverMergedAway() async {
+        let spans: [SlotRecluster.Span] = [.init(slot: 0, start: 0, end: 10), .init(slot: 0, start: 20, end: 30), .init(slot: 1, start: 40, end: 50)]
+        await #expect(throws: SlotRecluster.SplitError.degenerateCentroid) {
+            _ = try await SlotRecluster.run(spans: spans, slotCount: 8, settings: .init(mergeCosine: 0), embed: { ranges in
+                ranges.indices.map { [[1, 0], [-1, 0], [0, 1]][$0] }
+            })
+        }
     }
 
     /// A voice with a real mean direction is fine even when its rows are far apart.

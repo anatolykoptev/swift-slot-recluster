@@ -96,11 +96,11 @@ mutant embedding-count-short "$SRC" \
   'guard got.count >= part.count else { return Outcome(segments: [], units: 0, saturated: false, speakers: 0) }' \
   anEmbedderThatAnswersWithTheWrongCountIsAnError
 mutant embedding-validation-non-finite "$SRC" \
-  ' || !v.allSatisfy(\.isFinite)' \
-  ''
+  'guard squares.isFinite, squares > 0 else' \
+  'guard squares > 0 else'
 mutant embedding-validation-length "$SRC" \
-  'v.count != vectors[0].count || ' \
-  ''
+  'guard v.count == vectors[0].count else { throw SplitError.badEmbedding(index: i) }' \
+  '_ = i'
 mutant defaults-table "$SRC" \
   'maxClusters: Int = 8, mergeCosine: Float = 0.7' \
   'maxClusters: Int = 8, mergeCosine: Float = 0.65' \
@@ -166,13 +166,21 @@ mutant plan-setting-maxUnitSeconds "$SRC" \
   '("maxUnitSeconds", true)' \
   settingsOutsideTheirDomainAreRefusedBeforeEmbedding
 mutant rows-zero-refused "$SRC" \
-  'guard norm(v) > 0 else' \
-  'guard norm(v) >= 0 else' \
+  'guard squares.isFinite, squares > 0 else' \
+  'guard squares.isFinite, squares >= 0 else' \
   aZeroRowIsRefused
 mutant rows-norm-in-double "$SRC" \
   'squares += Double(x) * Double(x)' \
   'squares += Double(x * x)' \
   extremeFiniteMagnitudesKeepTheirDirection
+mutant merge-skips-cancelled-centroid "$SRC" \
+  'guard let ca = centres[a], let cb = centres[b] else { continue }' \
+  'let ca = centres[a] ?? [0, 0], cb = centres[b] ?? [0, 0]' \
+  aCancelledClusterIsNeverMergedAway
+mutant plan-piece-at-least-one "$SRC" \
+  'let wanted = max(1, (seconds / settings.maxUnitSeconds).rounded(.up))' \
+  'let wanted = (seconds / settings.maxUnitSeconds).rounded(.up)' \
+  aSpanCountsAtLeastOnePieceAgainstTheBudget
 mutant centroid-cancellation "$SRC" \
   'guard total > cancellation * weights.reduce(0, +) else' \
   'guard total > 0 else' \

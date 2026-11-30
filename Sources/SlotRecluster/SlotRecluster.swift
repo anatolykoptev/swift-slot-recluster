@@ -130,8 +130,8 @@ public enum SlotRecluster {
     public static let maxPieces = 100_000
 
     /// The checked planning step: validates the settings, `slotCount` and the timeline, then returns the pieces to embed:
-    /// every segment of `minUnitSeconds` or more, cut into equal pieces of at most `maxUnitSeconds`. Nothing is allocated
-    /// before the checks pass, and `run` embeds nothing before this succeeds. Spans may come in any order, but spans of
+    /// every segment of `minUnitSeconds` or more, cut into equal pieces of at most `maxUnitSeconds`. Every check passes
+    /// before the `Unit` array is allocated, and `run` calls the embedder only after this succeeds. Spans may come in any order, but spans of
     /// one slot must not overlap (touching is fine); spans of different slots may overlap, that is the diarizer's overlap.
     public static func plan(spans: [Span], slotCount: Int, settings: Settings) throws -> [Unit] {
         let fields: [(name: String, valid: Bool)] = [
@@ -158,7 +158,8 @@ public enum SlotRecluster {
             var n = 0
             if seconds >= settings.minUnitSeconds {
                 // Compared as a Double before any Int conversion: a NaN (or an infinity) fails the guard instead of trapping.
-                let wanted = (seconds / settings.maxUnitSeconds).rounded(.up)
+                // At least one piece: the quotient underflows to 0 for a huge maximum, and the span still takes one.
+                let wanted = max(1, (seconds / settings.maxUnitSeconds).rounded(.up))
                 guard wanted <= Double(maxPieces - pieces) else { throw SplitError.tooManyPieces }
                 n = Int(max(1, wanted))
                 pieces += n
@@ -200,22 +201,23 @@ public enum SlotRecluster {
             vectors += got
             from += batch
         }
-        for (i, v) in vectors.enumerated() where v.count != vectors[0].count || !v.allSatisfy(\.isFinite) {
-            throw SplitError.badEmbedding(index: i)
-        }
         let unit = try unitRows(vectors)
         let (labels, saturated) = cluster(units: units, unit: unit, slotCount: slotCount, settings: settings)
         let segments = try assemble(spans: spans, units: units, unit: unit, labels: labels)
         return Outcome(segments: segments, units: units.count, saturated: saturated, speakers: Set(segments.map(\.speaker)).count)
     }
 
-    /// The embeddings as unit rows, normalised once with a Double norm (a Float squared norm overflows for large finite
-    /// values and underflows for small ones). A zero row has no direction and is refused. Everything after this works on
-    /// these rows.
+    /// The embeddings as unit rows, in one pass per row: the width is checked against the first row, the squared norm is
+    /// summed in Double (a Float one overflows for large finite values and underflows for small ones), and the row is
+    /// scaled by that length. A NaN or an infinity makes the sum non-finite, a zero row makes it zero: neither has a
+    /// direction, both are refused. Everything after this works on these rows.
     static func unitRows(_ vectors: [[Float]]) throws -> [[Float]] {
         try vectors.enumerated().map { i, v in
-            guard norm(v) > 0 else { throw SplitError.badEmbedding(index: i) }
-            return normalized(v)
+            guard v.count == vectors[0].count else { throw SplitError.badEmbedding(index: i) }
+            let squares = squaredNorm(v)
+            guard squares.isFinite, squares > 0 else { throw SplitError.badEmbedding(index: i) }
+            let length = squares.squareRoot()
+            return v.map { Float(Double($0) / length) }
         }
     }
 
@@ -256,11 +258,10 @@ public enum SlotRecluster {
         while true {
             let ids = Set(labels).sorted()
             guard ids.count > 1 else { break }
-            let centres = ids.map { id -> [Float] in
+            let centres = ids.map { id -> [Float]? in
                 let idx = labels.indices.filter { labels[$0] == id }
                 let rows = idx.map { unit[$0] }
-                // A cluster that cancels out has no direction: it joins nothing here, and `assemble` reports it.
-                return centroid(of: rows, weights: idx.map { units[$0].seconds }) ?? [Float](repeating: 0, count: rows[0].count)
+                return centroid(of: rows, weights: idx.map { units[$0].seconds })
             }
             var best: Float?
             var pair: (Int, Int)?
@@ -268,7 +269,9 @@ public enum SlotRecluster {
                 let left = sourceSlots[ids[a], default: []]
                 let right = sourceSlots[ids[b], default: []]
                 if !left.isDisjoint(with: right) { continue }
-                let c = dot(centres[a], centres[b])
+                // A cluster that cancels out has no direction: it joins nothing (whatever `mergeCosine` is), and `assemble` reports it.
+                guard let ca = centres[a], let cb = centres[b] else { continue }
+                let c = dot(ca, cb)
                 if best == nil || c > best! { best = c; pair = (ids[a], ids[b]) }
             } }
             guard let best, let pair, best >= cosine else { break }
@@ -405,20 +408,20 @@ public enum SlotRecluster {
         return sum
     }
 
-    /// The Euclidean norm of `v`, summed in Double.
-    static func norm(_ v: [Float]) -> Double {
+    /// The squared Euclidean norm of `v`, summed in Double: infinite or NaN when `v` holds an infinity or a NaN.
+    static func squaredNorm(_ v: [Float]) -> Double {
         var squares = 0.0
         for x in v { squares += Double(x) * Double(x) }
-        return squares.squareRoot()
+        return squares
     }
 
     /// `v` scaled to unit length in Double; a zero vector stays zero.
     static func normalized(_ v: [Float]) -> [Float] {
-        let length = norm(v)
+        let length = squaredNorm(v).squareRoot()
         return length > 0 ? v.map { Float(Double($0) / length) } : v
     }
 
-    /// A centroid shorter than this share of the total weight is a cancellation (rows of unit length add up to at most
+    /// A centroid at or below this share of the total weight is a cancellation (rows of unit length add up to at most
     /// the total weight), its direction is rounding noise. Float rows that are exact opposites cancel to about 1e-7.
     static let cancellation = 1e-6
 
