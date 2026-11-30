@@ -184,10 +184,10 @@ apply() {
 }
 
 # test_completed_with_failures <log>: Swift Testing finished the run (its closing "Test run with N tests ... failed"
-# line is printed only when every test ran to the end) and reported failed tests, and nothing crashed. A crash or
+# line, "in N suites" only on newer toolchains, is printed only when every test ran to the end) and reported failed tests, and nothing crashed. A crash or
 # signal after some issues were logged is not a kill: the run never completed.
 test_completed_with_failures() {
-  grep -Eq '^✘ Test run with [0-9]+ tests? in [0-9]+ suites? failed after' "$1" || return 1
+  grep -Eq '^✘ Test run with [0-9]+ tests? (in [0-9]+ suites? )?failed after' "$1" || return 1
   ! grep -Eq 'Fatal error|unexpected signal|Illegal instruction|Segmentation fault|Bus error|Abort trap' "$1"
 }
 
@@ -250,7 +250,7 @@ for i in "${!NAMES[@]}"; do
     elif [ -n "${EXPECTS[$i]}" ] && ! test_failure_recorded "$test_log" "${EXPECTS[$i]}"; then
       verdict="FAIL  killed, but not by ${EXPECTS[$i]}"
     else
-      verdict="PASS  killed ($(grep -Ec '^✘ Test .* failed after' "$test_log" || true) failing tests)"
+      verdict="PASS  killed ($(grep -E '^✘ Test .* failed after' "$test_log" | grep -vc '^✘ Test run with' || true) failing tests)"
     fi
   fi
   printf '%-32s %s\n' "$name" "$verdict"
