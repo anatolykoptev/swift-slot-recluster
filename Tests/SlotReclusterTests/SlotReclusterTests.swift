@@ -188,6 +188,32 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
         #expect(report(m, out).speakers == 8)
     }
 
+    /// A voice under 2 s is not a cluster of its own even when it is a large share of a short slot: 1.8 s of a 25.8 s
+    /// slot is 7 %, so only the seconds clause of the size rule refuses it.
+    /// Mutation: SlotRecluster.split, delete the `minClusterSeconds` clause of the guard -> RED (the 1.8 s voice is split off).
+    @Test func aVoiceUnderTwoSecondsStaysInItsSlotEvenAsALargeShare() async throws {
+        var segs = turns(0, 0, from: 0)                                                 // 24 s
+        segs.append(.init(slot: 0, start: 100, end: 101.8, speaker: 1))                 // 1.8 s, 7 % of the slot
+        for slot in 1..<8 { segs += turns(slot, 10 + slot, from: 200 + Double(slot) * 40) }
+        let m = Meeting(segs: segs.sorted { $0.start < $1.start })
+        let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: m.embed)
+        #expect(out.saturated)
+        #expect(report(m, out).speakers == 8)
+    }
+
+    /// A slot is in use only at `minClusterSeconds` of speech: a 1.6 s slot is 3.2 % of a 49.6 s meeting, enough by
+    /// share alone, but it does not count, so seven slots in use do not saturate an eight-slot head.
+    /// Mutation: SlotRecluster.cluster, drop `seconds >= settings.minClusterSeconds &&` -> RED (saturated, 9 speakers).
+    @Test func aSlotUnderTwoSecondsDoesNotCountAsInUse() async throws {
+        var segs = turns(0, 0, from: 0, count: 1) + turns(0, 1, from: 40, count: 1)   // two people share slot 0
+        for slot in 1..<7 { segs += turns(slot, 10 + slot, from: 100 + Double(slot) * 40, count: 1) }
+        segs.append(.init(slot: 7, start: 500, end: 501.6, speaker: 20))              // 1.6 s: embedded, but under 2 s
+        let m = Meeting(segs: segs.sorted { $0.start < $1.start })
+        let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: m.embed)
+        #expect(!out.saturated)
+        #expect(report(m, out).speakers == 8)
+    }
+
     /// A segment under 1.5 s is not embedded; it takes the label of the nearest embedded unit of its own slot in time,
     /// not of a unit of another slot that happens to be closer.
     @Test func aShortSegmentTakesTheNearestUnitOfItsOwnSlot() async throws {
@@ -238,6 +264,15 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
         }
     }
 
+    /// Too many vectors is as wrong as too few: the extra ones would be paired with nothing.
+    /// Mutation: SlotRecluster.run, `guard got.count == part.count` -> `>=` -> RED (no error is thrown).
+    @Test func anEmbedderThatAnswersWithTooManyVectorsIsAnError() async {
+        let spans: [SlotRecluster.Span] = [.init(slot: 0, start: 0, end: 10)]
+        await #expect(throws: SlotRecluster.SplitError.embeddingCount(asked: 1, got: 2)) {
+            _ = try await SlotRecluster.run(spans: spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: { _ in [[1, 0], [0, 1]] })
+        }
+    }
+
     @Test func aLongSegmentIsEmbeddedInPiecesOfAtMostTenSeconds() {
         let units = SlotRecluster.units(for: [.init(slot: 3, start: 0, end: 25), .init(slot: 3, start: 30, end: 31.49)],
                                     settings: SlotRecluster.Settings())
@@ -252,6 +287,41 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
         let (labels, centres) = SlotRecluster.sphericalKMeans(x, k: 2)
         #expect(labels == [0, 0, 0, 1, 1, 1])
         #expect(SlotRecluster.dot(centres[0], centres[1]) < 0.2)
+    }
+
+    /// Spherical k-means keeps reassigning until the assignment is stable: on points at 10, 55, 60, 95, 140 and 165 degrees
+    /// the first assignment is [1, 0, 0, 0, 0, 0] and it takes two more rounds to settle on [1, 1, 1, 0, 0, 0].
+    /// Mutation: SlotRecluster.sphericalKMeans, `round > 0 && assigned == labels` -> `||` (or `!=`) -> RED (labels stop at [1, 0, 0, 0, 0, 0]).
+    @Test func sphericalKMeansIteratesUntilTheAssignmentIsStable() {
+        let x: [[Float]] = [10, 55, 60, 95, 140, 165].map { degrees in
+            let radians = Double(degrees) * Double.pi / 180
+            return [Float(cos(radians)), Float(sin(radians))]
+        }
+        let (labels, _) = SlotRecluster.sphericalKMeans(x, k: 2)
+        #expect(labels == [1, 1, 1, 0, 0, 0])
+    }
+
+    /// A long segment is cut into pieces and each piece is labelled on its own: one segment of 20 s whose first half is one
+    /// person and whose second half is another comes back as two segments, cut where the voice changes.
+    /// Mutation: SlotRecluster.assemble, the label-change test `!=` -> `==` (or the `slot ==` filter of `inside` -> `!=`) -> RED (one segment).
+    @Test func aSegmentWhoseHalvesAreTwoPeopleIsCutWhereTheVoiceChanges() async throws {
+        var segs: [Meeting.Seg] = [.init(slot: 0, start: 0, end: 20, speaker: 0)]
+        for slot in 1..<8 { segs += turns(slot, 10 + slot, from: 100 + Double(slot) * 40) }
+        let m = Meeting(segs: segs)
+        let embed: SlotRecluster.Embed = { ranges in
+            ranges.map { r in
+                if r.upperBound <= 20 { return m.direction(r.lowerBound < 10 ? 0 : 1) }   // the 20 s segment: two voices
+                return m.direction(m.speaker(at: (r.lowerBound + r.upperBound) / 2)!)
+            }
+        }
+        let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: embed)
+        #expect(out.saturated)
+        let first = try #require(out.segments.first { abs($0.start - 0) < 1e-6 })
+        let second = try #require(out.segments.first { abs($0.start - 10) < 1e-6 })
+        #expect(abs(first.end - 10) < 1e-6)
+        #expect(abs(second.end - 20) < 1e-6)
+        #expect(first.speaker != second.speaker)
+        #expect(out.speakers == 9)
     }
 
     /// One person the head gave two slots (a false split, like the 319 s second slot of a three-person podcast) is one
@@ -372,7 +442,7 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
 
     /// Property over three fixed seeds: speaker ids are dense from zero, and every output segment of a slot that
     /// produced embedded units carries a non-empty finite centroid of unit length, the same one on every segment of
-    /// that voice. The slots are derived from the input spans so the test cannot pass by dropping every centroid.
+    /// that voice. The slots come from `SlotRecluster.units(for:settings:)`, the library's own eligibility rule, so the test cannot pass by dropping every centroid.
     @Test func generatedMeetingsHaveDenseSpeakersAndUnitCentroids() async throws {
         for seed: UInt64 in [11, 29, 57] {
             let m = generatedMeeting(seed: seed)
@@ -380,7 +450,9 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
             let out = try await SlotRecluster.run(spans: m.spans, slotCount: 8, settings: settings, embed: m.embed)
             let ids = Set(out.segments.map(\.speaker)).sorted()
             #expect(ids == Array(0..<out.speakers))
-            let embeddedSlots = Set(m.spans.filter { $0.end - $0.start >= settings.minUnitSeconds }.map(\.slot))
+            let embedded = SlotRecluster.units(for: m.spans, settings: settings)
+            #expect(!embedded.isEmpty)
+            let embeddedSlots = Set(embedded.map(\.slot))
             var centroids: [Int: [Float]] = [:]
             for segment in out.segments {
                 let midpoint = (segment.start + segment.end) / 2
@@ -394,6 +466,15 @@ private func expectExactTimeCoverage(spans: [SlotRecluster.Span], segments: [Slo
                 if let seen = centroids[segment.speaker] { #expect(seen == segment.embedding) }
                 centroids[segment.speaker] = segment.embedding
             }
+        }
+    }
+
+    /// Mutation: SlotRecluster.run, drop `|| v.isEmpty` from the validation -> RED (no error is thrown).
+    @Test func emptyEmbeddingsAreRefusedEvenWhenEveryVectorIsEmpty() async {
+        // Every vector has the length of the first (0), so only the emptiness check can see it.
+        let spans: [SlotRecluster.Span] = [.init(slot: 0, start: 0, end: 10), .init(slot: 0, start: 20, end: 30)]
+        await #expect(throws: SlotRecluster.SplitError.badEmbedding(index: 0)) {
+            _ = try await SlotRecluster.run(spans: spans, slotCount: 8, settings: SlotRecluster.Settings(), embed: { ranges in ranges.map { _ in [] } })
         }
     }
 
